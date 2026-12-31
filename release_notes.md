@@ -1,3 +1,4 @@
 - Search works without any key: open data from Wikidata, KinoPoisk ratings and Russian Wikipedia.
 - Search results show the original title and the IMDb rating, and typos are forgiven.
 - A Kinopoisk Api Unofficial key is now optional.
+- Descriptions come from the film's page on KinoPoisk; Wikipedia is used when there is none.

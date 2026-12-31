@@ -41,7 +41,7 @@ function clean(f) {
   return {
     id, name: str(f.name) || 'Без названия', orig: str(f.orig), year: str(f.year), poster: str(f.poster), type: str(f.type),
     len: num(f.len), kp: num(f.kp), imdb: num(f.imdb), genres: list(f.genres), countries: list(f.countries), desc: str(f.desc),
-    qid: /^Q\d+$/.test(f.qid) ? f.qid : '', wiki: f.wiki === true,
+    qid: /^Q\d+$/.test(f.qid) ? f.qid : '', src: f.src === 'kp' || f.src === 'wiki' ? f.src : '',
     status: f.status === 'seen' ? 'seen' : 'want', my: my >= 1 && my <= 10 ? Math.round(my) : null, note: str(f.note),
     added: num(f.added) || Date.now(), seenAt: num(f.seenAt), synced: num(f.synced) || 0,
   };
@@ -82,12 +82,13 @@ async function api(path) {
 }
 /* Two sources of film data:
    - by default open ones, without any key: Wikidata (search, year, genres), rating.kinopoisk.ru
-     (KinoPoisk and IMDb ratings), Russian Wikipedia (description);
-   - with a personal key, Kinopoisk Api Unofficial, which also has KinoPoisk's own descriptions. */
+     (KinoPoisk and IMDb ratings), the film's page on kinopoisk.ru (description), Russian Wikipedia
+     (description when KinoPoisk has none or does not answer);
+   - with a personal key, Kinopoisk Api Unofficial, which also finds rare films. */
 const searchFilms = async q => (Native.hasKey()
   ? ((await api('/api/v2.1/films/search-by-keyword?page=1&keyword=' + encodeURIComponent(q))).films || []).map(fromApi).filter(f => f.id > 0)
   : openSearch(q));
-const loadFilm = async f => (Native.hasKey() ? { ...fromApi(await api('/api/v2.2/films/' + f.id)), wiki: false } : openFilm(f));
+const loadFilm = async f => (Native.hasKey() ? { ...fromApi(await api('/api/v2.2/films/' + f.id)), src: 'kp' } : openFilm(f));
 
 async function open(host, params) {
   const r = await request('fetch', `https://${host}/w/api.php?format=json&formatversion=2&` + new URLSearchParams(params));
@@ -130,7 +131,7 @@ function fromEntity(e) {
     id, qid: e.id, name, orig: title === name ? '' : title, year: years.length ? String(Math.min(...years)) : '',
     poster: `https://st.kp.yandex.net/images/film_iphone/iphone360_${id}.jpg`, type: series ? 'TV_SERIES' : 'FILM',
     len: minutes.length ? Math.round(Math.max(...minutes)) : null, kp: null, imdb: null, genres: [], countries: [],
-    desc: about('ru').replace(/^./, c => c.toUpperCase()), wiki: false,
+    desc: about('ru').replace(/^./, c => c.toUpperCase()), src: '',
   };
 }
 
@@ -163,19 +164,18 @@ async function openFilm(f) {
   const film = fromEntity(e);
   const genres = values(e, 'P136').map(v => v.id), countries = values(e, 'P495').map(v => v.id);
   const page = ((e.sitelinks || {}).ruwiki || {}).title;
-  const [m, names, text] = await Promise.all([
+  const [m, names] = await Promise.all([
     marks,
     genres.length + countries.length ? entities([...new Set([...genres, ...countries])].slice(0, 50), 'labels').catch(() => ({})) : {},
-    page ? open('ru.wikipedia.org', { action: 'query', prop: 'extracts', explaintext: 1, exsectionformat: 'wiki', redirects: 1, titles: page })
-      .then(j => (j.query.pages[0] || {}).extract || '').catch(() => '') : '',
   ]);
   const label = id => { const l = (names[id] || {}).labels || {}; return (l.ru || {}).value || ''; };
   film.genres = genres.map(label).filter(Boolean).slice(0, 5);
   film.countries = countries.map(label).filter(Boolean);
-  const desc = describe(text);
-  if (desc) { film.desc = desc; film.wiki = true; }
-  return Object.assign(film, m, { id: f.id });
+  return Object.assign(film, m, { id: f.id, page: page || '' });
 }
+
+const fromWikipedia = async page => describe((((await open('ru.wikipedia.org',
+  { action: 'query', prop: 'extracts', explaintext: 1, exsectionformat: 'wiki', redirects: 1, titles: page })).query.pages || [])[0] || {}).extract || '');
 
 /** First paragraph of the article and the beginning of its plot; the rest of the plot would be a spoiler. */
 function describe(text) {
@@ -380,8 +380,9 @@ function filmPage(page) {
         <div class="scores"><div>${score(f.kp)}<span>КиноПоиск</span></div><div>${score(f.imdb)}<span>IMDb</span></div></div></div></div>
       ${mine && mine.status === 'seen' ? `<section><h2>Моя оценка</h2><div class="rate">${Array.from({ length: 10 }, (_, i) => `<button data-rate="${i + 1}" aria-pressed="${mine.my === i + 1}">${i + 1}</button>`).join('')}</div></section>` : ''}
       ${mine ? `<section><h2>Комментарий</h2><textarea class="field" id="note" aria-label="Комментарий" placeholder="${mine.status === 'seen' ? 'Что понравилось или нет' : 'Например, кто посоветовал'}">${esc(mine.note)}</textarea></section>` : ''}
-      <section><h2>Описание</h2><p class="desc">${esc(f.desc || (page.busy ? 'Загружаю…' : 'Описания в базе нет.'))}</p></section>
-      ${f.wiki ? '<p class="meta" style="margin-top:-14px">Описание из Википедии</p>' : ''}
+      <section><h2>Описание</h2><p class="desc">${esc(page.busy && f.src !== 'kp' ? 'Загружаю…' : f.desc || 'Описания пока нет.')}</p></section>
+      ${page.check ? '<div><p class="meta" style="white-space:normal;margin-bottom:8px">КиноПоиск просит подтвердить, что вы не робот. После этого описание загрузится само.</p><button class="btn" id="check" style="width:100%">Открыть проверку</button></div>' : ''}
+      ${f.src === 'wiki' && !page.busy ? '<p class="meta" style="margin-top:-14px">Описание из Википедии</p>' : ''}
       ${f.genres.length || f.countries.length ? `<p class="meta" style="white-space:normal">${esc([f.genres.join(', '), f.countries.join(', ')].filter(Boolean).join(' · '))}</p>` : ''}
       ${page.error ? `<p class="meta" style="white-space:normal">${esc(page.error)}</p>` : ''}
       <div class="links"><button class="btn" id="kp">Открыть на КиноПоиске</button></div>
@@ -390,6 +391,7 @@ function filmPage(page) {
       : mine.status === 'want' ? `<button class="btn main" id="move">${ICON.check}Посмотрел</button>` : '<button class="btn" id="move">Вернуть в «Хочу посмотреть»</button>'}</div></div>`;
   $('#film-scroll').scrollTop = y;
   $('#back').onclick = back;
+  if ($('#check')) $('#check').onclick = () => { page.check = false; loadText(page, true); };
   $('#kp').onclick = () => Native.open(`https://www.kinopoisk.ru/film/${f.id}/`);
   view.querySelectorAll('[data-add]').forEach(b => {
     b.onclick = () => {
@@ -423,7 +425,7 @@ function filmPage(page) {
       };
     });
   }
-  if (!page.asked && !(mine && Date.now() - mine.synced < REFRESH_MS)) { page.asked = true; refresh(page); }
+  if (!page.asked && !(mine && mine.src === 'kp' && Date.now() - mine.synced < REFRESH_MS)) { page.asked = true; refresh(page); }
 }
 
 /** The search answer is short, so the full data is loaded when a film is opened. */
@@ -431,19 +433,50 @@ async function refresh(page) {
   page.busy = true;
   try {
     const full = await loadFilm(find(page.id) || page.film);
+    page.wiki = full.page;
     page.fresh = true;
-    const mine = find(page.id);
-    for (const target of [mine, page.film]) {
-      if (!target) continue;
-      for (const [k, v] of Object.entries(full)) if (k !== 'id' && k !== 'votes' && v != null && v !== '' && v.length !== 0 && !(k === 'name' && v === 'Без названия')) target[k] = v;
-    }
-    if (mine) { mine.synced = Date.now(); save(); }
+    apply(page, full);
+    if (find(page.id)) { find(page.id).synced = Date.now(); save(); }
   } catch (e) { page.error = 'Свежие данные не загрузились. ' + e.message; }
+  if (Native.hasKey() && page.fresh) { page.busy = false; redraw(page); } else { redraw(page); await loadText(page, false); }
+}
+
+/** Copies loaded data to the opened film and, if it has been saved by now, to the saved one. */
+function apply(page, data) {
+  for (const f of new Set([find(page.id), page.film])) {
+    if (!f) continue;
+    for (const [k, v] of Object.entries(data)) {
+      if (k === 'id' || k === 'votes' || k === 'page' || v == null || v === '' || v.length === 0 || (k === 'name' && v === 'Без названия')) continue;
+      if (k === 'desc' && f.src && !data.src) continue; // a one-line description never replaces a real one
+      f[k] = v;
+    }
+  }
+  if (find(page.id)) save();
+}
+
+/** Description from the film's own page on KinoPoisk; Wikipedia if that does not work out. */
+async function loadText(page, visible) {
+  page.busy = true;
+  if (visible) redraw(page);
+  const r = await request('kpText', page.id, visible);
+  if (r.status === 200) apply(page, { desc: r.body, src: 'kp' });
+  else {
+    page.check = r.status === 409;
+    const f = find(page.id) || page.film;
+    if (f.src !== 'kp' && page.wiki) {
+      const desc = await fromWikipedia(page.wiki).catch(() => '');
+      if (desc) apply(page, { desc, src: 'wiki' });
+    }
+  }
   page.busy = false;
+  redraw(page);
+}
+
+function redraw(page) {
   if (top_() !== page) return;
-  const note = $('#note'), typingNote = note && document.activeElement === note;
-  if (typingNote) { // do not disturb typing; the delay lets a tap on another button go through first
-    note.addEventListener('blur', () => setTimeout(() => { if (top_() === page && document.activeElement !== $('#note')) render(); }, 400), { once: true });
+  const note = $('#note');
+  if (note && document.activeElement === note) { // do not disturb typing; the delay lets a tap on another button go through first
+    note.addEventListener('blur', () => setTimeout(() => { if (document.activeElement !== $('#note')) redraw(page); }, 400), { once: true });
     return;
   }
   if (note && find(page.id)) find(page.id).note = note.value;
@@ -460,7 +493,7 @@ function settingsPage() {
         <div class="pair"><button class="btn" id="export">Сохранить</button><button class="btn" id="import">Загрузить</button></div></section>
       <section><h2>Обновление</h2><p>Установлена версия ${esc(Native.version())}</p><p class="status" id="upstatus" role="status">${esc(update.text)}</p>
         <button class="btn${update.url ? ' main' : ''}" id="update"${update.busy ? ' disabled' : ''}>${update.url ? 'Скачать и установить' : 'Проверить обновления'}</button></section>
-      <section><h2>Описания с КиноПоиска</h2><p>${has ? 'Ключ сохранён, фильмы ищутся в базе КиноПоиска. Лимит — 500 запросов в сутки.' : 'Необязательно. Сейчас описания берутся из Википедии. С бесплатным ключом с сайта kinopoiskapiunofficial.tech они будут с КиноПоиска, и найдётся больше редких фильмов.'}</p>
+      <section><h2>Редкие фильмы</h2><p>${has ? 'Ключ сохранён, фильмы ищутся в базе КиноПоиска. Лимит — 500 запросов в сутки.' : 'Необязательно. Если что-то не находится, поможет бесплатный ключ с сайта kinopoiskapiunofficial.tech: с ним поиск идёт по всей базе КиноПоиска.'}</p>
         ${has ? '<button class="btn" id="delkey">Убрать ключ</button>' : `<button class="btn" id="site">Открыть сайт</button>
         <input class="field" id="key" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Ключ" placeholder="Вставьте ключ">
         <button class="btn" id="savekey">Проверить и сохранить</button><p class="status" id="keystatus" role="status"></p>`}</section>

@@ -46,6 +46,8 @@ public class MainActivity extends Activity {
     private AtomicFile data;
     private int fileRequest;
     private String exportText;
+    private FrameLayout root;
+    private KpPage kp;
 
     @Override
     protected void onCreate(Bundle state) {
@@ -69,7 +71,7 @@ public class MainActivity extends Activity {
             }
         });
 
-        final FrameLayout root = new FrameLayout(this);
+        root = new FrameLayout(this);
         root.setBackgroundColor(bg);
         root.addView(web);
         // Android 15+ draws under the system bars: keep clear of them and of the keyboard.
@@ -89,6 +91,7 @@ public class MainActivity extends Activity {
     @Override
     @SuppressWarnings("deprecation")
     public void onBackPressed() {
+        if (kp != null && kp.closeIfVisible()) return;
         web.evaluateJavascript("onBack()", new ValueCallback<String>() {
             @Override
             public void onReceiveValue(String handled) {
@@ -100,12 +103,13 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         io.shutdown();
+        if (kp != null) kp.destroy();
         web.destroy();
         super.onDestroy();
     }
 
     /** Sends the answer for request `id` back to app.js. */
-    private void answer(final int id, final int status, final String body) {
+    void answer(final int id, final int status, final String body) {
         js("onNative(" + id + "," + status + "," + JSONObject.quote(body == null ? "" : body) + ")");
     }
 
@@ -125,7 +129,7 @@ public class MainActivity extends Activity {
         return c;
     }
 
-    private static byte[] readAll(InputStream in) throws IOException {
+    static byte[] readAll(InputStream in) throws IOException {
         try {
             ByteArrayOutputStream out = new ByteArrayOutputStream();
             byte[] buf = new byte[16384];
@@ -264,6 +268,19 @@ public class MainActivity extends Activity {
             if (url.startsWith("https://www.wikidata.org/w/api.php?") || url.startsWith("https://ru.wikipedia.org/w/api.php?")
                     || url.matches("https://rating\\.kinopoisk\\.ru/\\d+\\.xml")) get(id, url, null);
             else answer(id, 404, "");
+        }
+
+        /** Description from the film's page on kinopoisk.ru; `visible` shows the page, so the user can pass its check. */
+        @JavascriptInterface
+        public void kpText(final int id, final int film, final boolean visible) {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    if (isDestroyed()) return;
+                    if (kp == null) kp = new KpPage(MainActivity.this, root);
+                    kp.load(id, film, visible);
+                }
+            });
         }
 
         @JavascriptInterface
