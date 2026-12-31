@@ -34,16 +34,17 @@ const find = id => films.find(f => f.id === id);
 /** Accepts only known fields of the right type (used for saved and imported data). */
 function clean(f) {
   const id = Number(f && f.id);
-  if (!Number.isInteger(id) || id <= 0) return null;
+  if (!Number.isInteger(id) || id === 0) return null; // below zero: the number in Wikidata of a film that KinoPoisk does not have
   const str = v => (typeof v === 'string' ? v : '');
   const num = v => (typeof v === 'number' && isFinite(v) ? v : null);
   const list = v => (Array.isArray(v) ? v.filter(x => typeof x === 'string') : []);
-  const people = v => (Array.isArray(v) ? v.filter(p => p && Number.isInteger(p.id) && p.id > 0 && str(p.name)).map(p => ({ id: p.id, name: p.name })) : []);
+  const people = v => (Array.isArray(v) ? v.filter(p => p && Number.isInteger(p.id) && p.id !== 0 && str(p.name)).map(p => ({ id: p.id, name: p.name, ...(/^https:/.test(p.photo) ? { photo: p.photo } : {}) })) : []);
   const my = num(f.my);
   return {
     id, name: str(f.name) || 'Без названия', orig: str(f.orig), year: str(f.year), poster: str(f.poster), type: str(f.type),
     len: num(f.len), kp: num(f.kp), imdb: num(f.imdb), genres: list(f.genres), countries: list(f.countries), desc: str(f.desc),
-    qid: /^Q\d+$/.test(f.qid) ? f.qid : '', shelf: f.shelf === 'film' || f.shelf === 'series' ? f.shelf : '', big: str(f.big), blurb: str(f.blurb), age: str(f.age), kpData: f.kpData === true, kpVer: num(f.kpVer) || 0, directors: people(f.directors), actors: people(f.actors), src: f.src === 'kp' || f.src === 'wiki' ? f.src : '',
+    qid: /^Q\d+$/.test(f.qid) ? f.qid : '', shelf: f.shelf === 'film' || f.shelf === 'series' ? f.shelf : '', big: str(f.big), blurb: str(f.blurb), age: str(f.age), kpData: f.kpData === true, kpVer: num(f.kpVer) || 0, directors: people(f.directors), actors: people(f.actors), src: ['kp', 'wiki', 'enwiki'].includes(f.src) ? f.src : '',
+    wiki: /^https:\/\/(ru|en)\.wikipedia\.org\//.test(f.wiki) ? f.wiki : '', tt: /^tt\d+$/.test(f.tt) ? f.tt : '',
     status: f.status === 'seen' ? 'seen' : 'want', my: my >= 1 && my <= 10 ? Math.round(my) : null, note: str(f.note),
     added: num(f.added) || Date.now(), seenAt: num(f.seenAt), synced: num(f.synced) || 0,
   };
@@ -86,12 +87,14 @@ async function api(path) {
    - by default open ones, without any key: Wikidata (search, year, genres), rating.kinopoisk.ru
      (KinoPoisk and IMDb ratings), the film's page on kinopoisk.ru (the film's page on kinopoisk.ru (short line,
      description, genres, countries, age limit) Wikipedia
-     (description when KinoPoisk has none or does not answer);
+     (description when KinoPoisk has none or does not answer). A film that KinoPoisk does not have at all
+     is taken from Wikidata and Wikipedia; its id is then the Wikidata number with a minus;
    - with a personal key, Kinopoisk Api Unofficial, which also finds rare films. */
-const searchFilms = async q => (Native.hasKey()
-  ? ((await api('/api/v2.1/films/search-by-keyword?page=1&keyword=' + encodeURIComponent(q))).films || []).map(fromApi).filter(f => f.id > 0)
-  : openSearch(q));
-const loadFilm = async f => (Native.hasKey() ? { ...fromApi(await api('/api/v2.2/films/' + f.id)), src: 'kp' } : openFilm(f));
+const searchFilms = async q => {
+  const found = Native.hasKey() ? ((await api('/api/v2.1/films/search-by-keyword?page=1&keyword=' + encodeURIComponent(q))).films || []).map(fromApi).filter(f => f.id > 0) : [];
+  return found.length ? found : openSearch(q);
+};
+const loadFilm = async f => (Native.hasKey() && f.id > 0 ? { ...fromApi(await api('/api/v2.2/films/' + f.id)), src: 'kp' } : openFilm(f));
 
 /** Marks an error after which the same request is worth repeating. */
 const again = e => Object.assign(e, { again: true });
@@ -106,10 +109,11 @@ async function open(host, params) {
 }
 const wikidata = params => open('www.wikidata.org', params);
 const entities = async (ids, props) =>
-  (await wikidata({ action: 'wbgetentities', ids: ids.join('|'), props, languages: 'ru|en|mul', sitefilter: 'ruwiki' })).entities || {};
+  (await wikidata({ action: 'wbgetentities', ids: ids.join('|'), props, languages: 'ru|en|mul', sitefilter: 'ruwiki|enwiki' })).entities || {};
 
 /** KinoPoisk and IMDb ratings; empty if there are none. */
 async function ratings(id) {
+  if (id < 0) return { votes: 0 };
   const r = await request('fetch', `https://rating.kinopoisk.ru/${id}.xml`);
   if (r.status !== 200) return { kp: null, imdb: null, votes: 0 };
   const get = tag => (r.body.match(new RegExp(`<${tag}_rating[^>]*>([\\d.]+)<`)) || [])[1];
@@ -122,10 +126,14 @@ const values = (e, prop) => {
   const best = all.filter(c => c.rank === 'preferred');
   return (best.length ? best : all).map(c => c.mainsnak.datavalue.value);
 };
+// In Wikidata, but without a KinoPoisk number.
+const ONLY_WIKI = '-haswbstatement:P2603 haswbstatement:' + ['Q11424', 'Q93204', 'Q24862', 'Q202866', 'Q29168811', 'Q20650540', 'Q506240', 'Q5398426', 'Q1259759', 'Q581714'].map(q => 'P31=' + q).join('|');
 const SERIES = new Set(['Q5398426', 'Q1259759', 'Q581714', 'Q15416', 'Q63952888', 'Q117467246', 'Q526877']);
 
 /** Some names in Wikidata carry a note: «Диспетчер (фильм)». */
 const bare = s => s.replace(/\s*\((?:[^()]*\s)?(?:фильм|сериал|телесериал|мини-сериал|мультфильм|film|TV series|miniseries)(?:[\s,][^()]*)?\)$/i, '') || s;
+
+const wikiUrl = (l, title) => `https://${l}.wikipedia.org/wiki/${encodeURIComponent(title.replace(/ /g, '_'))}`;
 
 function fromEntity(e) {
   const label = l => bare(((e.labels || {})[l] || {}).value || '');
@@ -135,12 +143,19 @@ function fromEntity(e) {
   const years = [...values(e, 'P577'), ...values(e, 'P580')].map(v => parseInt(v.time.slice(1, 5), 10)).filter(y => y > 1800);
   const series = values(e, 'P31').some(v => SERIES.has(v.id)) || /сериал/i.test(about('ru'));
   const minutes = values(e, 'P2047').filter(v => /Q7727$/.test(v.unit)).map(v => Number(v.amount));
-  const id = Number(values(e, 'P2603')[0]);
+  const id = Number(values(e, 'P2603')[0]) || -Number(e.id.slice(1));
+  const link = l => ((e.sitelinks || {})[l + 'wiki'] || {}).title || '';
+  const review = ((e.claims || {}).P444 || []).find(c => c.mainsnak.datavalue && ((c.qualifiers || {}).P447 || []).some(x => ((x.datavalue || {}).value || {}).id === 'Q37312'));
+  const only = id > 0 ? {} : { // all that is needed when there is no KinoPoisk page
+    orig: label('en') && label('en') !== name ? label('en') : title === name ? '' : title,
+    ru: link('ru'), en: link('en'), tt: values(e, 'P345')[0] || '', imdb: review ? parseFloat(review.mainsnak.datavalue.value.replace(',', '.')) || null : null,
+    wiki: link('ru') ? wikiUrl('ru', link('ru')) : link('en') ? wikiUrl('en', link('en')) : '',
+  };
   return {
     id, qid: e.id, name, orig: title === name ? '' : title, year: years.length ? String(Math.min(...years)) : '',
     poster: posterOf(id), type: series ? 'TV_SERIES' : 'FILM',
     len: minutes.length ? Math.round(Math.max(...minutes)) : null, kp: null, imdb: null, genres: [], countries: [],
-    desc: about('ru').replace(/^./, c => c.toUpperCase()), src: '',
+    desc: about('ru').replace(/^./, c => c.toUpperCase()), src: '', ...only,
   };
 }
 
@@ -149,20 +164,49 @@ const words = s => s.toLowerCase().replace(/ё/g, 'е').split(/[^\p{L}\p{N}]+/u)
 async function openSearch(q) {
   const list = q.split(/[^\p{L}\p{N}]+/u).filter(Boolean);
   if (!list.length) return [];
-  const ask = async text => ((await wikidata({ action: 'query', list: 'search', srlimit: 14, srprop: '', srsearch: text + ' haswbstatement:P2603' })).query.search || []).map(x => x.title);
+  const ask = async (text, which = 'haswbstatement:P2603', limit = 14) => ((await wikidata({ action: 'query', list: 'search', srlimit: limit, srprop: '', srsearch: `${text} ${which}` })).query.search || []).map(x => x.title);
   const last = list[list.length - 1];
   const started = last.length > 2 ? [...list.slice(0, -1), last + '*'].join(' ') : ''; // the last word may be unfinished
+  const extra = ask(list.join(' '), ONLY_WIKI, 6).catch(() => []);
   let ids = [...new Set((await Promise.all([ask(list.join(' ')), started ? ask(started) : []])).flat())];
-  if (!ids.length) ids = await ask(list.map(w => (w.length > 3 ? w + '~' : w)).join(' ')); // forgives typos
+  const more = await extra;
+  if (!ids.length && !more.length) ids = await ask(list.map(w => (w.length > 3 ? w + '~' : w)).join(' ')); // forgives typos
+  ids = [...ids.slice(0, 16), ...more];
   if (!ids.length) return [];
-  const found = await entities(ids.slice(0, 16), 'labels|descriptions|claims');
+  const found = await entities(ids, 'labels|descriptions|claims|sitelinks');
   const seen = new Set();
-  const items = Object.values(found).filter(e => e.claims).map(fromEntity).filter(f => f.id > 0 && !seen.has(f.id) && seen.add(f.id));
-  await Promise.all(items.map(async f => Object.assign(f, await ratings(f.id))));
+  const items = Object.values(found).filter(e => e.claims).map(fromEntity).filter(f => (f.id > 0 || f.wiki) && !seen.has(f.id) && seen.add(f.id));
+  await Promise.all([wikiPosters(items), ...items.map(async f => Object.assign(f, await ratings(f.id)))]);
   // Exact titles first, then titles that begin with the text; the best known films go first in each group.
   const want = words(q).join(' ');
   const rank = f => Math.min(...[f.name, f.orig].map(n => { const s = words(n).join(' '); return s === want ? 0 : s.startsWith(want) ? 1 : s.includes(want) ? 2 : 3; }));
-  return items.map(f => ({ f, r: rank(f) })).sort((a, b) => a.r - b.r || b.f.votes - a.f.votes).map(x => x.f);
+  return items.map(f => ({ f, r: rank(f) })).filter(x => x.f.id > 0 || x.r < 3).sort((a, b) => a.r - b.r || (b.f.id > 0) - (a.f.id > 0) || b.f.votes - a.f.votes).map(x => x.f);
+}
+
+/** Posters of films that KinoPoisk does not have: the picture of the Russian article, otherwise of the English one. */
+async function wikiPosters(items) {
+  for (const l of ['ru', 'en']) {
+    const need = items.filter(f => f.id < 0 && !f.poster && f[l]);
+    if (!need.length) continue;
+    try {
+      const pages = (await open(l + '.wikipedia.org', { action: 'query', prop: 'pageimages', piprop: 'thumbnail', pithumbsize: 600, pilicense: 'any', pilimit: 50, titles: need.map(f => f[l]).join('|') })).query.pages || [];
+      for (const f of need) f.poster = (((pages.find(p => p.title === f[l]) || {}).thumbnail || {}).source || '').replace(/\?utm_.*$/, '');
+    } catch (e) { /* the title is shown instead */ }
+  }
+}
+
+/** Director and actors from Wikidata, with photos from Wikimedia Commons. */
+async function wikiPeople(e) {
+  const directors = values(e, 'P57').map(v => v.id).slice(0, 4), actors = values(e, 'P161').map(v => v.id).slice(0, 10);
+  const all = [...new Set([...directors, ...actors])];
+  if (!all.length) return {};
+  const found = await entities(all, 'labels|claims').catch(() => ({}));
+  const one = q => {
+    const p = found[q] || {}, l = p.labels || {}, photo = p.claims ? values(p, 'P18')[0] : '';
+    const name = ((l.ru || l.mul || l.en) || {}).value;
+    return name ? { id: -Number(q.slice(1)), name, ...(photo ? { photo: `https://commons.wikimedia.org/wiki/Special:FilePath/${encodeURIComponent(photo)}?width=330` } : {}) } : null;
+  };
+  return { directors: directors.map(one).filter(Boolean), actors: actors.map(one).filter(Boolean) };
 }
 
 async function openFilm(f) {
@@ -180,10 +224,12 @@ async function openFilm(f) {
   const label = id => { const l = (names[id] || {}).labels || {}; return (l.ru || {}).value || ''; };
   film.genres = genres.map(label).filter(Boolean).slice(0, 5);
   film.countries = countries.map(label).filter(Boolean);
+  if (f.id > 0) Object.assign(film, { wiki: '', tt: '' });
+  else await Promise.all([wikiPosters([film]), wikiPeople(e).then(p => Object.assign(film, p))]);
   return Object.assign(film, m, { id: f.id, page: page || '' });
 }
 
-const fromWikipedia = async page => describe((((await open('ru.wikipedia.org',
+const fromWikipedia = async (page, l = 'ru') => describe((((await open(l + '.wikipedia.org',
   { action: 'query', prop: 'extracts', explaintext: 1, exsectionformat: 'wiki', redirects: 1, titles: page })).query.pages || [])[0] || {}).extract || '');
 
 /** First paragraph of the article and the beginning of its plot; the rest of the plot would be a spoiler. */
@@ -194,7 +240,7 @@ function describe(text) {
     const end = Math.max(...['. ', '! ', '? ', '… '].map(x => p.lastIndexOf(x, max)));
     return end > max / 3 ? p.slice(0, end + 1) : p.slice(0, p.lastIndexOf(' ', max)) + '…';
   };
-  const plot = text.match(/\n==\s*(?:Сюжет|Синопсис|Краткое содержание|О сериале|О фильме)[^=\n]*==\s*\n+(?!=)([^\n]+)/i);
+  const plot = text.match(/\n==\s*(?:Сюжет|Синопсис|Краткое содержание|О сериале|О фильме|Plot|Synopsis|Premise)[^=\n]*==\s*\n+(?!=)([^\n]+)/i);
   return [cut(text.split('\n==')[0], 600), plot ? cut(plot[1], 420) : ''].filter(Boolean).join('\n\n');
 }
 
@@ -207,7 +253,7 @@ async function siteSearch(q, visible) {
   if (r.status !== 200 || !Array.isArray(list)) throw new Error('КиноПоиск не ответил. Попробуйте ещё раз.');
   return list.map(f => ({ ...f, orig: f.orig === f.name ? '' : f.orig, poster: posterOf(f.id), len: null, kp: null, imdb: null, genres: [], countries: [], desc: '' }));
 }
-const posterOf = id => `https://st.kp.yandex.net/images/film_iphone/iphone360_${id}.jpg`;
+const posterOf = id => (id < 0 ? '' : `https://st.kp.yandex.net/images/film_iphone/iphone360_${id}.jpg`);
 
 // ---------- Loading a list of titles ----------
 /* The file has { titles: [{ name, orig, year, series, id? }] }. A title is added only if its name, year and kind all match,
@@ -225,9 +271,10 @@ async function patiently(run) {
   }
 }
 
-async function findOpen(t) {
+/** With `wiki`, looks only among films that KinoPoisk does not have. */
+async function findOpen(t, wiki) {
   const ask = async s => ((await patiently(() => wikidata({ action: 'query', list: 'search', srlimit: 10, srprop: '',
-    srsearch: s.split(/[^\p{L}\p{N}]+/u).filter(Boolean).join(' ') + ' haswbstatement:P2603' }))).query.search || []).map(x => x.title);
+    srsearch: s.split(/[^\p{L}\p{N}]+/u).filter(Boolean).join(' ') + (wiki ? ' ' + ONLY_WIKI : ' haswbstatement:P2603') }))).query.search || []).map(x => x.title);
   // With the year first: «Анна» alone has too many namesakes.
   const ids = [...new Set([...await ask(`${t.orig || t.name} ${t.year}`), ...await ask(t.name), ...(t.orig ? await ask(t.orig) : [])])].slice(0, 25);
   if (!ids.length) return null;
@@ -235,9 +282,9 @@ async function findOpen(t) {
   const titles = e => [...Object.values(e.labels || {}).map(l => l.value), ...Object.values(e.aliases || {}).flat().map(a => a.value)];
   const fits = list => list.some(n => same(n, t.name) || same(n, t.orig));
   const close = ids.filter(id => names[id] && fits(titles(names[id])));
-  const full = await patiently(() => entities((close.length ? close : ids).slice(0, close.length ? 6 : 3), 'labels|descriptions|claims'));
+  const full = await patiently(() => entities((close.length ? close : ids).slice(0, close.length ? 6 : 3), 'labels|descriptions|claims|sitelinks'));
   const found = Object.values(full).filter(e => {
-    if (!e.claims || !(Number(values(e, 'P2603')[0]) > 0)) return false;
+    if (!e.claims || (wiki ? !fromEntity(e).wiki : !(Number(values(e, 'P2603')[0]) > 0))) return false;
     const kinds = values(e, 'P31').map(v => v.id), series = kinds.some(k => SERIES.has(k));
     if (t.series ? !series && kinds.includes('Q11424') : series) return false;
     if (![...values(e, 'P577'), ...values(e, 'P580')].some(v => near(v.time.slice(1, 5), t.year))) return false;
@@ -245,7 +292,10 @@ async function findOpen(t) {
   });
   const exact = found.filter(e => ((e.labels || {}).ru || {}).value && same(e.labels.ru.value, t.name));
   const best = exact.length ? exact : found;
-  return best.length === 1 ? fromEntity(best[0]) : null; // several equal ones: KinoPoisk itself will tell
+  if (best.length !== 1) return null; // several equal ones: KinoPoisk itself will tell
+  const film = fromEntity(best[0]);
+  await wikiPosters([film]);
+  return film;
 }
 
 async function findOnSite(t, visible) {
@@ -301,7 +351,7 @@ async function runTitles(list, visible) {
   while (hard.length && !job.error && !job.check) {
     const t = hard[0];
     try {
-      const f = await findOnSite(t, show);
+      const f = await findOnSite(t, show) || await findOpen(t, true).catch(e => { if (e.message === ERRORS[0]) throw e; return null; });
       show = false;
       failed = 0;
       if (f) { await addTitle(t, f); job.done++; } else job.missed.push(t);
@@ -401,7 +451,7 @@ function rowHtml(f) {
   const saved = find(f.id);
   const meta = [f.year, isSeries(f) ? 'сериал' : '', f.orig].filter(Boolean).join(', ');
   return `<button class="row" data-open="${f.id}">${poster(f)}<span class="info"><span class="name">${esc(f.name)}</span><span class="meta">${esc(meta)}</span>
-    <span class="marks"><span>КиноПоиск ${score(f.kp)}</span>${Native.hasKey() ? '' : `<span>IMDb ${score(f.imdb)}</span>`}${saved ? `<span class="saved">${saved.status === 'seen' ? 'Просмотрен' : 'В списке'}</span>` : ''}</span></span></button>`;
+    <span class="marks">${f.id < 0 ? '<span>Из Википедии</span>' : `<span>КиноПоиск ${score(f.kp)}</span>`}${Native.hasKey() || (f.id < 0 && !f.imdb) ? '' : `<span>IMDb ${score(f.imdb)}</span>`}${saved ? `<span class="saved">${saved.status === 'seen' ? 'Просмотрен' : 'В списке'}</span>` : ''}</span></span></button>`;
 }
 
 /** A film on the shelf: the poster shows the user's own mark if there is one, otherwise the KinoPoisk rating. */
@@ -572,7 +622,7 @@ function fillFound() {
 // ---------- Film page ----------
 /** Portrait and name; without a portrait the initials stay visible. */
 const personHtml = (p, role) => `<button class="person" data-person="${p.id}"><span class="face"><span>${esc(p.name.split(' ').map(w => w[0]).slice(0, 2).join(''))}</span>
-  <img src="https://st.kp.yandex.net/images/actor_iphone/iphone360_${p.id}.jpg" alt="" loading="lazy"></span><span class="who">${esc(p.name)}</span>${role ? `<span class="role">${role}</span>` : ''}</button>`;
+  ${p.id > 0 || p.photo ? `<img src="${p.id > 0 ? `https://st.kp.yandex.net/images/actor_iphone/iphone360_${p.id}.jpg` : esc(p.photo)}" alt="" loading="lazy">` : ''}</span><span class="who">${esc(p.name)}</span>${role ? `<span class="role">${role}</span>` : ''}</button>`;
 
 function filmPage(page) {
   const mine = find(page.id);
@@ -589,16 +639,16 @@ function filmPage(page) {
         <p class="meta">${esc([f.year, isSeries(f) ? 'сериал' : '', time.trim(), f.age].filter(Boolean).join(', '))}</p>
         ${f.genres.length ? `<p class="meta" style="margin-top:0">${esc(f.genres.join(', '))}</p>` : ''}
         ${f.countries.length ? `<p class="meta" style="margin-top:0">${esc(f.countries.join(', '))}</p>` : ''}
-        <div class="scores"><div>${score(f.kp)}<span>КиноПоиск</span></div><div>${score(f.imdb)}<span>IMDb</span></div></div></div>
+        ${f.id > 0 || f.imdb ? `<div class="scores">${f.id > 0 ? `<div>${score(f.kp)}<span>КиноПоиск</span></div>` : ''}<div>${score(f.imdb)}<span>IMDb</span></div></div>` : ''}</div>
       ${mine && mine.status === 'seen' ? `<section><h2>Моя оценка</h2><div class="rate">${Array.from({ length: 10 }, (_, i) => `<button data-rate="${i + 1}" aria-pressed="${mine.my === i + 1}">${i + 1}</button>`).join('')}</div></section>` : ''}
       <section>${f.blurb ? `<p class="blurb">${esc(f.blurb)}</p>` : ''}<p class="desc">${esc(page.busy && f.src !== 'kp' ? 'Загружаю описание…' : f.desc || 'Описания пока нет.')}</p>
-        ${f.src === 'wiki' && !page.busy ? '<p class="meta source">Описание из Википедии</p>' : ''}</section>
+        ${f.id < 0 ? `<p class="meta source">На КиноПоиске не найден, данные из ${f.src === 'enwiki' ? 'английской ' : ''}Википедии</p>` : f.src === 'wiki' && !page.busy ? '<p class="meta source">Описание из Википедии</p>' : ''}</section>
       ${page.check ? '<section class="stack"><p class="meta">КиноПоиск просит подтвердить, что вы не робот. После этого описание загрузится само.</p><button class="btn" id="check">Открыть проверку</button></section>' : ''}
       ${page.error ? `<p class="meta">${esc(page.error)}</p>` : ''}
       ${(f.directors || []).length || (f.actors || []).length ? `<section><h2>${[(f.directors || []).length ? 'Режиссёр' : '', (f.actors || []).length ? 'актёры' : ''].filter(Boolean).join(' и ').replace(/^./, c => c.toUpperCase())}</h2>
         <div class="people">${(f.directors || []).map(p => personHtml(p, 'режиссёр')).join('')}${(f.actors || []).map(p => personHtml(p, '')).join('')}</div></section>` : ''}
       ${mine ? `<section><h2>Комментарий</h2><textarea class="field" id="note" aria-label="Комментарий" placeholder="${mine.status === 'seen' ? 'Что понравилось или нет' : 'Например, кто посоветовал'}">${esc(mine.note)}</textarea></section>` : ''}
-      <div class="stack"><button class="btn" id="kp">Открыть на КиноПоиске</button>
+      <div class="stack">${f.id > 0 ? '<button class="btn" id="kp">Открыть на КиноПоиске</button>' : `${f.wiki ? '<button class="btn" id="wiki">Открыть в Википедии</button>' : ''}${f.tt ? '<button class="btn" id="imdb">Открыть на IMDb</button>' : ''}`}
       ${mine ? `<button class="btn" id="shelf">Переставить на полку «${SHELVES[isSeries(f) ? 'film' : 'series']}»</button>` : ''}</div>
     </article></div><div class="veil"></div>
     <button class="float glass" id="back" aria-label="Назад">${ICON.back}</button>
@@ -613,8 +663,10 @@ function filmPage(page) {
   $('#film-scroll').scrollTop = y;
   $('#back').onclick = back;
   if ($('#check')) $('#check').onclick = () => { page.check = false; loadText(page, true); };
-  view.querySelectorAll('[data-person]').forEach(b => { b.onclick = () => Native.open(`https://www.kinopoisk.ru/name/${b.dataset.person}/`); });
-  $('#kp').onclick = () => Native.open(`https://www.kinopoisk.ru/film/${f.id}/`);
+  view.querySelectorAll('[data-person]').forEach(b => { b.onclick = () => Native.open(b.dataset.person > 0 ? `https://www.kinopoisk.ru/name/${b.dataset.person}/` : 'https://ru.wikipedia.org/w/index.php?search=' + encodeURIComponent(b.querySelector('.who').textContent)); });
+  if ($('#wiki')) $('#wiki').onclick = () => Native.open(f.wiki);
+  if ($('#imdb')) $('#imdb').onclick = () => Native.open(`https://www.imdb.com/title/${f.tt}/`);
+  if ($('#kp')) $('#kp').onclick = () => Native.open(`https://www.kinopoisk.ru/film/${f.id}/`);
   view.querySelectorAll('[data-add]').forEach(b => {
     b.onclick = () => {
       const now = Date.now(), status = b.dataset.add;
@@ -656,7 +708,7 @@ function filmPage(page) {
     });
   }
   if (!page.asked && !(mine && mine.kpVer >= KP_VERSION && Date.now() - mine.synced < REFRESH_MS)) { page.asked = true; refresh(page); }
-  if (!f.big && !page.bigAsked) { page.bigAsked = true; loadPoster(page); }
+  if (f.id > 0 && !f.big && !page.bigAsked) { page.bigAsked = true; loadPoster(page); }
 }
 
 async function loadPoster(page) {
@@ -670,6 +722,7 @@ async function refresh(page) {
   try {
     const full = await loadFilm(find(page.id) || page.film);
     page.wiki = full.page;
+    page.en = full.en;
     page.fresh = true;
     apply(page, full);
     if (find(page.id)) { find(page.id).synced = Date.now(); save(); }
@@ -683,7 +736,7 @@ function apply(page, data) {
   for (const f of new Set([find(page.id), page.film])) {
     if (!f) continue;
     for (const [k, v] of Object.entries(data)) {
-      if (k === 'id' || k === 'votes' || k === 'page' || v == null || v === '' || v.length === 0 || (k === 'name' && v === 'Без названия')) continue;
+      if (k === 'id' || k === 'votes' || k === 'page' || k === 'ru' || k === 'en' || v == null || v === '' || v.length === 0 || (k === 'name' && v === 'Без названия')) continue;
       if (k === 'desc' && f.src && !data.src) continue; // a one-line description never replaces a real one
       if ((k === 'genres' || k === 'countries') && f.kpData && !data.kpData) continue; // KinoPoisk's own lists stay
       f[k] = v;
@@ -694,6 +747,7 @@ function apply(page, data) {
 
 /** Description from the film's own page on KinoPoisk; Wikipedia if that does not work out. */
 async function loadText(page, visible) {
+  if (page.id < 0) return loadWiki(page);
   page.busy = true;
   if (visible) redraw(page);
   const r = await request('kpText', page.id, visible);
@@ -712,6 +766,25 @@ async function loadText(page, visible) {
   }
   page.busy = false;
   redraw(page);
+}
+
+/** The same for a film that KinoPoisk does not have. Then the site is asked again: the film may have appeared there. */
+async function loadWiki(page) {
+  let desc = page.wiki ? await fromWikipedia(page.wiki).catch(() => '') : '', src = 'wiki';
+  if (!desc && page.en) { desc = await fromWikipedia(page.en, 'en').catch(() => ''); src = 'enwiki'; }
+  if (desc) apply(page, { desc, src, kpVer: KP_VERSION });
+  page.busy = false;
+  redraw(page);
+  if (job.running) return; // the site answers one question at a time
+  const f = find(page.id) || page.film, was = page.id;
+  const kp = await findOnSite({ name: f.name, orig: f.orig, year: f.year, series: isSeries(f) }, false).catch(() => null);
+  if (!kp || find(kp.id)) return;
+  for (const x of new Set([find(was), page.film])) {
+    if (x) Object.assign(x, { id: kp.id, poster: kp.poster, big: '', src: '', kpVer: 0, wiki: '', tt: '', directors: [], actors: [] });
+  }
+  page.id = kp.id;
+  if (find(page.id)) save();
+  await refresh(page);
 }
 
 function redraw(page) {

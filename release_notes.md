@@ -1,2 +1,3 @@
-- Loading a list of titles no longer stops when a server is busy: the app waits and tries again by itself.
-- Titles that were not checked yet are counted separately and are no longer shown as "not found".
+- Films that KinoPoisk does not have are now found too: the description, poster, director and actors come from Wikipedia and Wikidata. KinoPoisk still comes first.
+- If such a film later appears on KinoPoisk, the app switches to its data by itself. Your rating and comment stay.
+- Loading a list of titles uses the same rule.

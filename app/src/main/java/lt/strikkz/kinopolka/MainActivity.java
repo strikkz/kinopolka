@@ -306,7 +306,7 @@ public class MainActivity extends Activity {
         /** Open sources that need no key: search and texts from Wikimedia, ratings from KinoPoisk. */
         @JavascriptInterface
         public void fetch(int id, String url) {
-            if (url.startsWith("https://www.wikidata.org/w/api.php?") || url.startsWith("https://ru.wikipedia.org/w/api.php?")
+            if (url.startsWith("https://www.wikidata.org/w/api.php?") || url.matches("https://(ru|en)\\.wikipedia\\.org/w/api\\.php\\?.*")
                     || url.matches("https://rating\\.kinopoisk\\.ru/\\d+\\.xml")) get(id, url, null);
             else answer(id, 404, "");
         }

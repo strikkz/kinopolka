@@ -11,6 +11,6 @@ An Android app that keeps the films you want to watch and the ones you have alre
 - Backup to a file and restore from it.
 - In-app updates from the Releases page of this repository.
 
-No account or key is needed. Film data comes from open sources: Wikidata (search, year, genres, length), rating.kinopoisk.ru (KinoPoisk and IMDb ratings), the film's page on kinopoisk.ru (description), Russian Wikipedia (fallback description, CC BY-SA 4.0). Optionally, a free personal key for [Kinopoisk Api Unofficial](https://kinopoiskapiunofficial.tech) can be entered in the settings to find rare films; it is stored only on the phone.
+No account or key is needed. Film data comes from open sources: Wikidata (search, year, genres, length), rating.kinopoisk.ru (KinoPoisk and IMDb ratings), the film's page on kinopoisk.ru (description), Russian Wikipedia (fallback description, CC BY-SA 4.0). KinoPoisk always comes first; a film that it does not have is taken from Wikidata and Wikipedia (description, poster, director, actors), and the app checks later whether it has appeared on KinoPoisk. Optionally, a free personal key for [Kinopoisk Api Unofficial](https://kinopoiskapiunofficial.tech) can be entered in the settings to find rare films; it is stored only on the phone.
 
 The interface is a local web page (`app/src/main/assets`) inside a thin Android shell with no third-party libraries. The APK is built by GitHub Actions on every push to `main` and published on the Releases page.
