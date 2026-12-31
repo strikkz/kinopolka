@@ -15,7 +15,7 @@ import android.widget.FrameLayout;
 import org.json.JSONTokener;
 
 /**
- * Opens a page on kinopoisk.ru, as a browser would, and reads it: a film's page (assets/kp.js)
+ * Opens a page on kinopoisk.ru, as a browser would, and reads it: a film's page (assets/kp.js), its stills (assets/kpstills.js)
  * or a list of search results (assets/kpsearch.js).
  * The page is hidden. If KinoPoisk asks to prove that the visitor is not a robot, the app never tries to pass
  * that by itself: it reports status 409, and the page is shown to the user when they ask for it.
@@ -75,6 +75,10 @@ class KpPage {
 
     void film(int request, int film, boolean visible) {
         load(request, "https://www.kinopoisk.ru/film/" + film + "/", script("kp.js") + "(" + film + ")", visible);
+    }
+
+    void stills(int request, int film) {
+        load(request, "https://www.kinopoisk.ru/film/" + film + "/stills/", script("kpstills.js") + "(" + film + ")", false);
     }
 
     void search(int request, String query, boolean visible) {

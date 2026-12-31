@@ -154,3 +154,13 @@ progress { width: 100%; height: 10px; accent-color: var(--accent); }
 }
 @media (min-width: 560px) { .grid { grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); } }
 @media (prefers-reduced-motion: reduce) { .enter .sheet { animation: none; } .cell { transition: none; } }
+
+.still { flex: none; width: 214px; height: 120px; border-radius: 18px; overflow: hidden; background: #cfe4e9; padding: 0; }
+.still img { width: 100%; height: 100%; object-fit: cover; object-position: 50% 25%; display: block; }
+#viewer { position: fixed; inset: 0; z-index: 50; background: #0d1c21; }
+#viewer .slides { display: flex; height: 100%; overflow-x: auto; scroll-snap-type: x mandatory; scrollbar-width: none; }
+#viewer .slides::-webkit-scrollbar { display: none; }
+#viewer .slides > div { flex: none; width: 100%; height: 100%; display: grid; place-items: center; scroll-snap-align: center; scroll-snap-stop: always; }
+#viewer img { width: 100%; height: 100%; object-fit: contain; }
+#which { position: absolute; left: 0; right: 0; bottom: calc(var(--bottom, 0px) + 24px); margin: 0; text-align: center; color: #fff; pointer-events: none; }
+#closeviewer { left: 12px; }

@@ -1,2 +1,2 @@
-- Your list can be filtered by genre and by country. Open the panel with the button next to the settings.
-- Genres and countries of films loaded as a list are filled in by themselves, there is no need to open each film.
+- The film page has stills: a strip under the actors. Tap a still to see it on the whole screen and swipe to the next one.
+- Stills load when you open a film or a series, also for those saved earlier.

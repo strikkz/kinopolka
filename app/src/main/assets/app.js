@@ -45,6 +45,7 @@ function clean(f) {
     len: num(f.len), kp: num(f.kp), imdb: num(f.imdb), genres: list(f.genres), countries: list(f.countries), desc: str(f.desc),
     qid: /^Q\d+$/.test(f.qid) ? f.qid : '', shelf: f.shelf === 'film' || f.shelf === 'series' ? f.shelf : '', big: str(f.big), blurb: str(f.blurb), age: str(f.age), kpData: f.kpData === true, kpVer: num(f.kpVer) || 0, directors: people(f.directors), actors: people(f.actors), src: ['kp', 'wiki', 'enwiki'].includes(f.src) ? f.src : '',
     wiki: /^https:\/\/(ru|en)\.wikipedia\.org\//.test(f.wiki) ? f.wiki : '', tt: /^tt\d+$/.test(f.tt) ? f.tt : '',
+    stills: list(f.stills).filter(s => /^\d+\/[\w-]+$/.test(s)), stillsAt: num(f.stillsAt) || 0,
     status: f.status === 'seen' ? 'seen' : 'want', my: my >= 1 && my <= 10 ? Math.round(my) : null, note: str(f.note),
     added: num(f.added) || Date.now(), seenAt: num(f.seenAt), synced: num(f.synced) || 0,
   };
@@ -486,6 +487,7 @@ window.setInsets = (top, bottom) => {
 };
 window.setInsets(...Native.insets().split(',').map(Number));
 function back() {
+  if (closeStills()) return true;
   if (stack.length < 2) return false;
   if (document.activeElement) document.activeElement.blur(); // stores an unfinished comment
   $('#toast').hidden = true;
@@ -704,6 +706,40 @@ function fillFound() {
 const personHtml = (p, role) => `<button class="person" data-person="${p.id}"><span class="face"><span>${esc(p.name.split(' ').map(w => w[0]).slice(0, 2).join(''))}</span>
   ${p.id > 0 || p.photo ? `<img src="${p.id > 0 ? `https://st.kp.yandex.net/images/actor_iphone/iphone360_${p.id}.jpg` : esc(p.photo)}" alt="" loading="lazy">` : ''}</span><span class="who">${esc(p.name)}</span>${role ? `<span class="role">${role}</span>` : ''}</button>`;
 
+const stillUrl = (s, size) => `https://avatars.mds.yandex.net/get-kinopoisk-image/${s}/${size}`;
+
+/** Stills over the whole screen: swipe sideways, tap or "back" to close. */
+function showStills(stills, at) {
+  closeStills();
+  document.body.insertAdjacentHTML('beforeend', `<div id="viewer" role="dialog" aria-label="Кадры"><div class="slides">${stills.map(s => `<div><img src="${stillUrl(s, '1920x1080')}" alt="" loading="lazy"></div>`).join('')}</div>
+    <p id="which"></p><button class="float glass" id="closeviewer" aria-label="Закрыть">${ICON.back}</button></div>`);
+  const slides = $('#viewer .slides'), count = () => { $('#which').textContent = `${Math.round(slides.scrollLeft / slides.clientWidth) + 1} из ${stills.length}`; };
+  slides.scrollLeft = at * slides.clientWidth;
+  count();
+  slides.onscroll = count;
+  slides.onclick = closeStills;
+  $('#closeviewer').onclick = closeStills;
+}
+function closeStills() {
+  const open = $('#viewer');
+  if (open) open.remove();
+  return !!open;
+}
+
+/** Stills are read once; if there were none, the app looks again in a week. */
+async function loadStills(page) {
+  const f = find(page.id) || page.film;
+  if (!f || page.id < 0 || page.stillsAsked || page.check || job.running || top_() !== page) return;
+  if ((f.stills || []).length || Date.now() - (f.stillsAt || 0) < REFRESH_MS) return;
+  page.stillsAsked = true;
+  const r = await request('kpStills', page.id);
+  let stills = null;
+  try { stills = JSON.parse(r.body); } catch (e) { /* not read: next time */ }
+  if (r.status !== 200 || !Array.isArray(stills)) return;
+  apply(page, { stills, stillsAt: Date.now() });
+  if (stills.length) redraw(page);
+}
+
 function filmPage(page) {
   const mine = find(page.id);
   const f = mine || page.film;
@@ -727,6 +763,7 @@ function filmPage(page) {
       ${page.error ? `<p class="meta">${esc(page.error)}</p>` : ''}
       ${(f.directors || []).length || (f.actors || []).length ? `<section><h2>${[(f.directors || []).length ? 'Режиссёр' : '', (f.actors || []).length ? 'актёры' : ''].filter(Boolean).join(' и ').replace(/^./, c => c.toUpperCase())}</h2>
         <div class="people">${(f.directors || []).map(p => personHtml(p, 'режиссёр')).join('')}${(f.actors || []).map(p => personHtml(p, '')).join('')}</div></section>` : ''}
+      ${(f.stills || []).length ? `<section><h2>Кадры</h2><div class="people">${f.stills.map((s, i) => `<button class="still" data-still="${i}" aria-label="Кадр ${i + 1}"><img src="${stillUrl(s, '600x900')}" alt="" loading="lazy"></button>`).join('')}</div></section>` : ''}
       ${mine ? `<section><h2>Комментарий</h2><textarea class="field" id="note" aria-label="Комментарий" placeholder="${mine.status === 'seen' ? 'Что понравилось или нет' : 'Например, кто посоветовал'}">${esc(mine.note)}</textarea></section>` : ''}
       <div class="stack">${f.id > 0 ? '<button class="btn" id="kp">Открыть на КиноПоиске</button>' : `${f.wiki ? '<button class="btn" id="wiki">Открыть в Википедии</button>' : ''}${f.tt ? '<button class="btn" id="imdb">Открыть на IMDb</button>' : ''}`}
       ${mine ? `<button class="btn" id="shelf">Переставить на полку «${SHELVES[isSeries(f) ? 'film' : 'series']}»</button>` : ''}</div>
@@ -743,6 +780,7 @@ function filmPage(page) {
   $('#film-scroll').scrollTop = y;
   $('#back').onclick = back;
   if ($('#check')) $('#check').onclick = () => { page.check = false; loadText(page, true); };
+  view.querySelectorAll('[data-still]').forEach(b => { b.onclick = () => showStills(f.stills, Number(b.dataset.still)); });
   view.querySelectorAll('[data-person]').forEach(b => { b.onclick = () => Native.open(b.dataset.person > 0 ? `https://www.kinopoisk.ru/name/${b.dataset.person}/` : 'https://ru.wikipedia.org/w/index.php?search=' + encodeURIComponent(b.querySelector('.who').textContent)); });
   if ($('#wiki')) $('#wiki').onclick = () => Native.open(f.wiki);
   if ($('#imdb')) $('#imdb').onclick = () => Native.open(`https://www.imdb.com/title/${f.tt}/`);
@@ -788,6 +826,7 @@ function filmPage(page) {
     });
   }
   if (!page.asked && !(mine && mine.kpVer >= KP_VERSION && Date.now() - mine.synced < REFRESH_MS)) { page.asked = true; refresh(page); }
+  else if (!page.asked) loadStills(page);
   if (f.id > 0 && !f.big && !page.bigAsked) { page.bigAsked = true; loadPoster(page); }
 }
 
@@ -846,6 +885,7 @@ async function loadText(page, visible) {
   }
   page.busy = false;
   redraw(page);
+  loadStills(page);
 }
 
 /** The same for a film that KinoPoisk does not have. Then the site is asked again: the film may have appeared there. */
@@ -855,7 +895,7 @@ async function loadWiki(page) {
   if (desc) apply(page, { desc, src, kpVer: KP_VERSION });
   page.busy = false;
   redraw(page);
-  if (job.running) return; // the site answers one question at a time
+  if (job.running || top_() !== page) return; // the site answers one question at a time
   const f = find(page.id) || page.film, was = page.id;
   const kp = await findOnSite({ name: f.name, orig: f.orig, year: f.year, series: isSeries(f) }, false).catch(() => null);
   if (!kp || find(kp.id)) return;
