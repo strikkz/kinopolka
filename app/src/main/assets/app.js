@@ -2,6 +2,7 @@
 /* UI and logic of Kinopolka. The Android side (MainActivity.java) gives the `Native` object:
    network requests, storage, file export/import and installing updates. */
 
+const KP_VERSION = 2; // grows when more is read from the film's page: films saved before are then read again
 const REFRESH_MS = 7 * 24 * 3600 * 1000; // ratings of a saved film are refreshed when opened, at most weekly
 
 // ---------- Android bridge ----------
@@ -37,11 +38,12 @@ function clean(f) {
   const str = v => (typeof v === 'string' ? v : '');
   const num = v => (typeof v === 'number' && isFinite(v) ? v : null);
   const list = v => (Array.isArray(v) ? v.filter(x => typeof x === 'string') : []);
+  const people = v => (Array.isArray(v) ? v.filter(p => p && Number.isInteger(p.id) && p.id > 0 && str(p.name)).map(p => ({ id: p.id, name: p.name })) : []);
   const my = num(f.my);
   return {
     id, name: str(f.name) || 'Без названия', orig: str(f.orig), year: str(f.year), poster: str(f.poster), type: str(f.type),
     len: num(f.len), kp: num(f.kp), imdb: num(f.imdb), genres: list(f.genres), countries: list(f.countries), desc: str(f.desc),
-    qid: /^Q\d+$/.test(f.qid) ? f.qid : '', shelf: f.shelf === 'film' || f.shelf === 'series' ? f.shelf : '', big: str(f.big), blurb: str(f.blurb), age: str(f.age), kpData: f.kpData === true, src: f.src === 'kp' || f.src === 'wiki' ? f.src : '',
+    qid: /^Q\d+$/.test(f.qid) ? f.qid : '', shelf: f.shelf === 'film' || f.shelf === 'series' ? f.shelf : '', big: str(f.big), blurb: str(f.blurb), age: str(f.age), kpData: f.kpData === true, kpVer: num(f.kpVer) || 0, directors: people(f.directors), actors: people(f.actors), src: f.src === 'kp' || f.src === 'wiki' ? f.src : '',
     status: f.status === 'seen' ? 'seen' : 'want', my: my >= 1 && my <= 10 ? Math.round(my) : null, note: str(f.note),
     added: num(f.added) || Date.now(), seenAt: num(f.seenAt), synced: num(f.synced) || 0,
   };
@@ -559,6 +561,10 @@ function fillFound() {
 }
 
 // ---------- Film page ----------
+/** Portrait and name; without a portrait the initials stay visible. */
+const personHtml = (p, role) => `<button class="person" data-person="${p.id}"><span class="face"><span>${esc(p.name.split(' ').map(w => w[0]).slice(0, 2).join(''))}</span>
+  <img src="https://st.kp.yandex.net/images/actor_iphone/iphone360_${p.id}.jpg" alt="" loading="lazy"></span><span class="who">${esc(p.name)}</span>${role ? `<span class="role">${role}</span>` : ''}</button>`;
+
 function filmPage(page) {
   const mine = find(page.id);
   const f = mine || page.film;
@@ -580,6 +586,8 @@ function filmPage(page) {
         ${f.src === 'wiki' && !page.busy ? '<p class="meta source">Описание из Википедии</p>' : ''}</section>
       ${page.check ? '<section class="stack"><p class="meta">КиноПоиск просит подтвердить, что вы не робот. После этого описание загрузится само.</p><button class="btn" id="check">Открыть проверку</button></section>' : ''}
       ${page.error ? `<p class="meta">${esc(page.error)}</p>` : ''}
+      ${(f.directors || []).length || (f.actors || []).length ? `<section><h2>${[(f.directors || []).length ? 'Режиссёр' : '', (f.actors || []).length ? 'актёры' : ''].filter(Boolean).join(' и ').replace(/^./, c => c.toUpperCase())}</h2>
+        <div class="people">${(f.directors || []).map(p => personHtml(p, 'режиссёр')).join('')}${(f.actors || []).map(p => personHtml(p, '')).join('')}</div></section>` : ''}
       ${mine ? `<section><h2>Комментарий</h2><textarea class="field" id="note" aria-label="Комментарий" placeholder="${mine.status === 'seen' ? 'Что понравилось или нет' : 'Например, кто посоветовал'}">${esc(mine.note)}</textarea></section>` : ''}
       <div class="stack"><button class="btn" id="kp">Открыть на КиноПоиске</button>
       ${mine ? `<button class="btn" id="shelf">Переставить на полку «${SHELVES[isSeries(f) ? 'film' : 'series']}»</button>` : ''}</div>
@@ -596,6 +604,7 @@ function filmPage(page) {
   $('#film-scroll').scrollTop = y;
   $('#back').onclick = back;
   if ($('#check')) $('#check').onclick = () => { page.check = false; loadText(page, true); };
+  view.querySelectorAll('[data-person]').forEach(b => { b.onclick = () => Native.open(`https://www.kinopoisk.ru/name/${b.dataset.person}/`); });
   $('#kp').onclick = () => Native.open(`https://www.kinopoisk.ru/film/${f.id}/`);
   view.querySelectorAll('[data-add]').forEach(b => {
     b.onclick = () => {
@@ -637,7 +646,7 @@ function filmPage(page) {
       };
     });
   }
-  if (!page.asked && !(mine && mine.src === 'kp' && (mine.kpData || Native.hasKey()) && Date.now() - mine.synced < REFRESH_MS)) { page.asked = true; refresh(page); }
+  if (!page.asked && !(mine && mine.kpVer >= KP_VERSION && Date.now() - mine.synced < REFRESH_MS)) { page.asked = true; refresh(page); }
   if (!f.big && !page.bigAsked) { page.bigAsked = true; loadPoster(page); }
 }
 
@@ -656,7 +665,8 @@ async function refresh(page) {
     apply(page, full);
     if (find(page.id)) { find(page.id).synced = Date.now(); save(); }
   } catch (e) { page.error = 'Свежие данные не загрузились. ' + e.message; }
-  if (Native.hasKey() && page.fresh) { page.busy = false; redraw(page); } else { redraw(page); await loadText(page, false); }
+  redraw(page);
+  await loadText(page, false);
 }
 
 /** Copies loaded data to the opened film and, if it has been saved by now, to the saved one. */
@@ -681,7 +691,7 @@ async function loadText(page, visible) {
   let data = {};
   if (r.status === 200) {
     try { data = JSON.parse(r.body); } catch (e) { /* treated as no description */ }
-    apply(page, { ...data, kpData: true, ...(data.desc ? { src: 'kp' } : {}) });
+    apply(page, { ...data, kpData: true, kpVer: data.desc ? KP_VERSION : 0, ...(data.desc ? { src: 'kp' } : {}) });
   }
   if (!data.desc) {
     page.check = r.status === 409;

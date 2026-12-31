@@ -1,2 +1,2 @@
-- Load a whole list of titles from a file: the app finds each one by name, year and kind, and shows what it could not find.
-- New button "Search on KinoPoisk" in the search: it finds rare and brand new titles.
+- The film page shows the director and the main actors with photos. Tap a person to open their page on KinoPoisk.
+- Films saved earlier get this when you open them.

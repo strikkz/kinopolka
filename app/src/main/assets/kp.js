@@ -1,5 +1,5 @@
 /* Runs inside the film's page on kinopoisk.ru and returns, as JSON text, what KinoPoisk says about
-   the film: short line, description, genres, countries, age limit. Returns null if it is not there (yet). */
+   the film: short line, description, genres, countries, age limit, directors, actors. Returns null if it is not there (yet). */
 (function (id) {
   if (!new RegExp('/(film|series)/' + id + '(/|$)').test(location.pathname)) return null;
   var text = function (e) { return (e.innerText || e.textContent || '').replace(/[ \t\u00a0]+/g, ' ').replace(/\s*\n\s*/g, '\n').trim(); };
@@ -32,9 +32,21 @@
     return (!about || after(e, about)) && text(e).length > 20 && !e.parentElement.querySelector('a');
   })[0];
   var age = above('span, div').map(text).filter(function (s) { return /^\d{1,2}\+$/.test(s); })[0];
+  // People: links to their pages in the same block as the caption.
+  var people = function (css, caption, limit) {
+    var box = above(css).filter(function (e) { return caption.test(text(e)); })[0], list = [];
+    while (box && !box.querySelector('a[href*="/name/"]')) box = box.parentElement;
+    if (!box || box === main || box.querySelector('h1')) return list;
+    Array.prototype.forEach.call(box.querySelectorAll('a[href*="/name/"]'), function (a) {
+      var id = /\/name\/(\d+)/.exec(a.getAttribute('href')), name = text(a);
+      if (id && name && name !== '...' && list.length < limit && !list.some(function (p) { return p.id === +id[1]; })) list.push({ id: +id[1], name: name });
+    });
+    return list;
+  };
   if (!desc && !(short && document.readyState === 'complete')) return null;
   return JSON.stringify({
     desc: desc.slice(0, 5000), blurb: short ? text(short).slice(0, 500) : '', age: age || '',
-    genres: names('a[href*="/genre--"]').slice(0, 8), countries: names('a[href*="/country--"]').slice(0, 8)
+    genres: names('a[href*="/genre--"]').slice(0, 8), countries: names('a[href*="/country--"]').slice(0, 8),
+    directors: people('div, span, td, dt', /^Режисс[её]р$/, 4), actors: people('h2, h3', /^В главных ролях$/, 12)
   });
 })
