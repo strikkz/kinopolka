@@ -41,7 +41,7 @@ function clean(f) {
   return {
     id, name: str(f.name) || 'Без названия', orig: str(f.orig), year: str(f.year), poster: str(f.poster), type: str(f.type),
     len: num(f.len), kp: num(f.kp), imdb: num(f.imdb), genres: list(f.genres), countries: list(f.countries), desc: str(f.desc),
-    qid: /^Q\d+$/.test(f.qid) ? f.qid : '', shelf: f.shelf === 'film' || f.shelf === 'series' ? f.shelf : '', src: f.src === 'kp' || f.src === 'wiki' ? f.src : '',
+    qid: /^Q\d+$/.test(f.qid) ? f.qid : '', shelf: f.shelf === 'film' || f.shelf === 'series' ? f.shelf : '', blurb: str(f.blurb), age: str(f.age), kpData: f.kpData === true, src: f.src === 'kp' || f.src === 'wiki' ? f.src : '',
     status: f.status === 'seen' ? 'seen' : 'want', my: my >= 1 && my <= 10 ? Math.round(my) : null, note: str(f.note),
     added: num(f.added) || Date.now(), seenAt: num(f.seenAt), synced: num(f.synced) || 0,
   };
@@ -82,7 +82,8 @@ async function api(path) {
 }
 /* Two sources of film data:
    - by default open ones, without any key: Wikidata (search, year, genres), rating.kinopoisk.ru
-     (KinoPoisk and IMDb ratings), the film's page on kinopoisk.ru (description), Russian Wikipedia
+     (KinoPoisk and IMDb ratings), the film's page on kinopoisk.ru (the film's page on kinopoisk.ru (short line,
+     description, genres, countries, age limit) Wikipedia
      (description when KinoPoisk has none or does not answer);
    - with a personal key, Kinopoisk Api Unofficial, which also finds rare films. */
 const searchFilms = async q => (Native.hasKey()
@@ -382,11 +383,11 @@ function filmPage(page) {
     <div class="scroll" id="film-scroll" data-id="${f.id}"><article class="film">
       <div class="film-top">${poster(f)}<div class="info"><h1>${esc(f.name)}</h1>
         ${f.orig ? `<p class="meta">${esc(f.orig)}</p>` : ''}
-        <p class="meta">${esc([f.year, isSeries(f) ? 'сериал' : '', time.trim()].filter(Boolean).join(' · '))}</p>
+        <p class="meta">${esc([f.year, isSeries(f) ? 'сериал' : '', time.trim(), f.age].filter(Boolean).join(' · '))}</p>
         <div class="scores"><div>${score(f.kp)}<span>КиноПоиск</span></div><div>${score(f.imdb)}<span>IMDb</span></div></div></div></div>
       ${mine && mine.status === 'seen' ? `<section><h2>Моя оценка</h2><div class="rate">${Array.from({ length: 10 }, (_, i) => `<button data-rate="${i + 1}" aria-pressed="${mine.my === i + 1}">${i + 1}</button>`).join('')}</div></section>` : ''}
       ${mine ? `<section><h2>Комментарий</h2><textarea class="field" id="note" aria-label="Комментарий" placeholder="${mine.status === 'seen' ? 'Что понравилось или нет' : 'Например, кто посоветовал'}">${esc(mine.note)}</textarea></section>` : ''}
-      <section><h2>Описание</h2><p class="desc">${esc(page.busy && f.src !== 'kp' ? 'Загружаю…' : f.desc || 'Описания пока нет.')}</p></section>
+      <section><h2>Описание</h2>${f.blurb ? `<p class="blurb">${esc(f.blurb)}</p>` : ''}<p class="desc">${esc(page.busy && f.src !== 'kp' ? 'Загружаю…' : f.desc || 'Описания пока нет.')}</p></section>
       ${page.check ? '<div><p class="meta" style="white-space:normal;margin-bottom:8px">КиноПоиск просит подтвердить, что вы не робот. После этого описание загрузится само.</p><button class="btn" id="check" style="width:100%">Открыть проверку</button></div>' : ''}
       ${f.src === 'wiki' && !page.busy ? '<p class="meta" style="margin-top:-14px">Описание из Википедии</p>' : ''}
       ${f.genres.length || f.countries.length ? `<p class="meta" style="white-space:normal">${esc([f.genres.join(', '), f.countries.join(', ')].filter(Boolean).join(' · '))}</p>` : ''}
@@ -440,7 +441,7 @@ function filmPage(page) {
       };
     });
   }
-  if (!page.asked && !(mine && mine.src === 'kp' && Date.now() - mine.synced < REFRESH_MS)) { page.asked = true; refresh(page); }
+  if (!page.asked && !(mine && mine.src === 'kp' && (mine.kpData || Native.hasKey()) && Date.now() - mine.synced < REFRESH_MS)) { page.asked = true; refresh(page); }
 }
 
 /** The search answer is short, so the full data is loaded when a film is opened. */
@@ -463,6 +464,7 @@ function apply(page, data) {
     for (const [k, v] of Object.entries(data)) {
       if (k === 'id' || k === 'votes' || k === 'page' || v == null || v === '' || v.length === 0 || (k === 'name' && v === 'Без названия')) continue;
       if (k === 'desc' && f.src && !data.src) continue; // a one-line description never replaces a real one
+      if ((k === 'genres' || k === 'countries') && f.kpData && !data.kpData) continue; // KinoPoisk's own lists stay
       f[k] = v;
     }
   }
@@ -474,8 +476,12 @@ async function loadText(page, visible) {
   page.busy = true;
   if (visible) redraw(page);
   const r = await request('kpText', page.id, visible);
-  if (r.status === 200) apply(page, { desc: r.body, src: 'kp' });
-  else {
+  let data = {};
+  if (r.status === 200) {
+    try { data = JSON.parse(r.body); } catch (e) { /* treated as no description */ }
+    apply(page, { ...data, kpData: true, ...(data.desc ? { src: 'kp' } : {}) });
+  }
+  if (!data.desc) {
     page.check = r.status === 409;
     const f = find(page.id) || page.film;
     if (f.src !== 'kp' && page.wiki) {
