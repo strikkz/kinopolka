@@ -1,0 +1,1 @@
+- First version: search by title, KinoPoisk and IMDb ratings, "want to watch" and "watched" lists, own rating and comment, backup file, in-app updates.

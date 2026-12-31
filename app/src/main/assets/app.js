@@ -1,0 +1,436 @@
+'use strict';
+/* UI and logic of Kinopolka. The Android side (MainActivity.java) gives the `Native` object:
+   network requests, storage, file export/import and installing updates. */
+
+const REPO = 'strikkz/kinopolka';
+const REFRESH_MS = 7 * 24 * 3600 * 1000; // ratings of a saved film are refreshed when opened, at most weekly
+
+// ---------- Android bridge ----------
+const waiting = new Map();
+let seq = 0;
+window.onNative = (id, status, body) => {
+  const done = waiting.get(id);
+  if (done) { waiting.delete(id); done({ status, body }); }
+};
+const request = (method, ...args) => new Promise(resolve => {
+  const id = ++seq;
+  waiting.set(id, resolve);
+  Native[method](id, ...args);
+});
+
+// ---------- Data ----------
+let films = [];
+let loadFailed = false;
+try {
+  const raw = Native.load();
+  if (raw) films = JSON.parse(raw).films.map(clean).filter(Boolean);
+} catch (e) { loadFailed = true; }
+
+const save = () => {
+  if (!Native.save(JSON.stringify({ version: 1, films }))) toast('Не удалось сохранить: проверьте свободную память');
+};
+const find = id => films.find(f => f.id === id);
+
+/** Accepts only known fields of the right type (used for saved and imported data). */
+function clean(f) {
+  const id = Number(f && f.id);
+  if (!Number.isInteger(id) || id <= 0) return null;
+  const str = v => (typeof v === 'string' ? v : '');
+  const num = v => (typeof v === 'number' && isFinite(v) ? v : null);
+  const list = v => (Array.isArray(v) ? v.filter(x => typeof x === 'string') : []);
+  const my = num(f.my);
+  return {
+    id, name: str(f.name) || 'Без названия', orig: str(f.orig), year: str(f.year), poster: str(f.poster), type: str(f.type),
+    len: num(f.len), kp: num(f.kp), imdb: num(f.imdb), genres: list(f.genres), countries: list(f.countries), desc: str(f.desc),
+    status: f.status === 'seen' ? 'seen' : 'want', my: my >= 1 && my <= 10 ? Math.round(my) : null, note: str(f.note),
+    added: num(f.added) || Date.now(), seenAt: num(f.seenAt), synced: num(f.synced) || 0,
+  };
+}
+
+/** One film from either API answer (search list or film page). */
+function fromApi(j) {
+  const s = v => (v == null || v === 'null' ? '' : String(v));
+  const rating = v => { const t = s(v); const n = parseFloat(t); return t.includes('%') || !(n > 0) ? null : n; };
+  const length = v => {
+    const t = s(v);
+    if (t.includes(':')) { const [h, m] = t.split(':').map(Number); return h * 60 + m || null; }
+    return parseInt(t, 10) || null;
+  };
+  const name = s(j.nameRu) || s(j.nameOriginal) || s(j.nameEn);
+  const orig = s(j.nameOriginal) || s(j.nameEn);
+  return {
+    id: Number(j.kinopoiskId || j.filmId), name: name || 'Без названия', orig: orig === name ? '' : orig,
+    year: s(j.year), poster: s(j.posterUrlPreview) || s(j.posterUrl), type: s(j.type), len: length(j.filmLength),
+    kp: rating(j.ratingKinopoisk != null ? j.ratingKinopoisk : j.rating), imdb: rating(j.ratingImdb),
+    genres: (j.genres || []).map(g => s(g.genre)).filter(Boolean), countries: (j.countries || []).map(c => s(c.country)).filter(Boolean),
+    desc: s(j.description) || s(j.shortDescription),
+  };
+}
+
+const ERRORS = {
+  0: 'Нет связи с сервером. Проверьте интернет и попробуйте ещё раз.',
+  401: 'Ключ не подходит. Проверьте его в настройках.',
+  402: 'На сегодня запросы по ключу закончились. Завтра поиск снова заработает.',
+  403: 'Сервер отклонил ключ. Проверьте его в настройках.',
+  404: 'Фильм не найден в базе.',
+  429: 'Слишком много запросов подряд. Подождите пару секунд.',
+};
+async function api(path) {
+  const r = await request('api', path);
+  if (r.status !== 200) throw new Error(ERRORS[r.status] || `Сервер КиноПоиска не отвечает (ошибка ${r.status}). Попробуйте позже.`);
+  try { return JSON.parse(r.body); } catch (e) { throw new Error('Сервер прислал непонятный ответ. Попробуйте позже.'); }
+}
+const searchFilms = async q =>
+  ((await api('/api/v2.1/films/search-by-keyword?page=1&keyword=' + encodeURIComponent(q))).films || []).map(fromApi).filter(f => f.id > 0);
+const loadFilm = async id => fromApi(await api('/api/v2.2/films/' + id));
+
+// ---------- Helpers ----------
+const $ = s => document.querySelector(s);
+const view = $('#view');
+const esc = s => String(s).replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
+const ICON = {
+  back: '<svg viewBox="0 0 24 24"><path d="M19 12H5M12 19l-7-7 7-7"/></svg>',
+  gear: '<svg viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></svg>',
+  check: '<svg viewBox="0 0 24 24"><path d="M5 13l4 4L19 7"/></svg>',
+  search: '<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg>',
+  trash: '<svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg>',
+};
+const tone = n => (n >= 7 ? 'good' : n >= 5 ? 'mid' : 'bad');
+const score = n => (n == null ? '<b>—</b>' : `<b class="${tone(n)}">${n.toFixed(1)}</b>`);
+const isSeries = f => /SERIES|SHOW/.test(f.type);
+const poster = f => `<span class="poster"><span>${esc(f.name)}</span>${/^https:/.test(f.poster) ? `<img src="${esc(f.poster)}" alt="" loading="lazy">` : ''}</span>`;
+// A poster that failed to load is removed, the film name under it stays visible.
+document.addEventListener('error', e => { if (e.target.tagName === 'IMG') e.target.remove(); }, true);
+
+let toastTimer;
+function toast(text, action, run) {
+  const t = $('#toast');
+  t.innerHTML = `<span>${esc(text)}</span>` + (action ? `<button>${esc(action)}</button>` : '');
+  if (action) t.querySelector('button').onclick = () => { t.hidden = true; run(); };
+  t.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.hidden = true; }, action ? 6000 : 3500);
+}
+
+// ---------- Navigation ----------
+const ui = { tab: 'want', q: '', sort: { want: 'added', seen: 'added' }, scroll: { want: 0, seen: 0 }, find: { q: '', items: null, error: '', busy: false, scroll: 0 } };
+let stack = [{ name: 'list' }];
+const top_ = () => stack[stack.length - 1];
+
+function keepScroll() {
+  const s = $('.scroll');
+  if (!s) return;
+  if (top_().name === 'list') ui.scroll[ui.tab] = s.scrollTop;
+  if (top_().name === 'search') ui.find.scroll = s.scrollTop;
+}
+function go(page) { keepScroll(); stack.push(page); render(); }
+function back() {
+  if (stack.length < 2) return false;
+  if (document.activeElement) document.activeElement.blur(); // stores an unfinished comment
+  stack.pop();
+  render();
+  return true;
+}
+window.onBack = back;
+function render() { ({ list: listPage, search: searchPage, film: filmPage, settings: settingsPage })[top_().name](top_()); }
+
+// ---------- My films ----------
+const SORTS = {
+  added: ['Сначала новые', (a, b) => (b.seenAt && a.seenAt && a.status === 'seen' ? b.seenAt - a.seenAt : b.added - a.added)],
+  my: ['По моей оценке', (a, b) => (b.my || 0) - (a.my || 0)],
+  kp: ['По КиноПоиску', (a, b) => (b.kp || 0) - (a.kp || 0)],
+  imdb: ['По IMDb', (a, b) => (b.imdb || 0) - (a.imdb || 0)],
+  year: ['По году', (a, b) => (parseInt(b.year, 10) || 0) - (parseInt(a.year, 10) || 0)],
+  name: ['По названию', (a, b) => a.name.localeCompare(b.name, 'ru')],
+};
+
+function rowHtml(f, mode) {
+  const saved = mode === 'search' && find(f.id);
+  const meta = [f.year, isSeries(f) ? 'сериал' : '', f.genres.slice(0, 2).join(', ')].filter(Boolean).join(' · ');
+  const marks = mode === 'search'
+    ? `<span>КиноПоиск ${score(f.kp)}</span>${saved ? `<span class="saved">${saved.status === 'seen' ? 'Просмотрен' : 'В списке'}</span>` : ''}`
+    : `<span>КП ${score(f.kp)}</span><span>IMDb ${score(f.imdb)}</span>${f.my ? `<span class="mine">Моя <b>${f.my}</b></span>` : ''}`;
+  return `<div class="row"><button class="row-main" data-open="${f.id}">${poster(f)}<span class="info">
+    <span class="name">${esc(f.name)}</span><span class="meta">${esc(meta)}</span>
+    ${mode !== 'search' && f.note ? `<span class="note">${esc(f.note)}</span>` : ''}<span class="marks">${marks}</span></span></button>
+    ${mode === 'want' ? `<button class="done" data-done="${f.id}" aria-label="Посмотрел: ${esc(f.name)}"><i>${ICON.check}</i></button>` : ''}</div>`;
+}
+
+function listPage() {
+  const count = s => films.filter(f => f.status === s).length;
+  const tab = (id, label) => `<button class="tab" role="tab" data-tab="${id}" aria-selected="${ui.tab === id}">${label}<b>${count(id)}</b></button>`;
+  const sorts = Object.entries(SORTS).filter(([k]) => k !== 'my' || ui.tab === 'seen');
+  view.innerHTML = `<div class="screen">
+    <header class="bar"><h1>Кинополка</h1><button class="icon" id="gear" aria-label="Настройки">${ICON.gear}</button></header>
+    <div class="tabs" role="tablist">${tab('want', 'Хочу посмотреть')}${tab('seen', 'Просмотрено')}</div>
+    <div class="drawer">
+      ${count(ui.tab) ? `<div class="tools"><input class="field" id="filter" type="search" placeholder="Найти в списке" aria-label="Найти в списке" value="${esc(ui.q)}">
+        <select class="field" id="sort" aria-label="Порядок">${sorts.map(([k, v]) => `<option value="${k}"${ui.sort[ui.tab] === k ? ' selected' : ''}>${v[0]}</option>`).join('')}</select></div>` : ''}
+      <div class="scroll" id="rows"></div>
+      <div class="foot"><button class="btn main" id="add">${ICON.search}Найти фильм</button></div>
+    </div></div>`;
+  fillRows();
+  $('.scroll').scrollTop = ui.scroll[ui.tab];
+  $('#gear').onclick = () => go({ name: 'settings' });
+  $('#add').onclick = () => { ui.find = { q: '', items: null, error: '', busy: false, scroll: 0 }; go({ name: 'search' }); };
+  view.querySelectorAll('[data-tab]').forEach(b => { b.onclick = () => { keepScroll(); ui.tab = b.dataset.tab; ui.q = ''; render(); }; });
+  if ($('#filter')) {
+    $('#filter').oninput = e => { ui.q = e.target.value; fillRows(); };
+    $('#sort').onchange = e => { ui.sort[ui.tab] = e.target.value; fillRows(); $('.scroll').scrollTop = 0; };
+  }
+}
+
+function fillRows() {
+  const all = films.filter(f => f.status === ui.tab);
+  const q = ui.q.trim().toLowerCase();
+  const text = f => [f.name, f.orig, f.year, f.note, ...f.genres].join(' ').toLowerCase();
+  const shown = all.filter(f => !q || text(f).includes(q)).sort(SORTS[ui.sort[ui.tab]][1]);
+  const empty = (h, p) => `<div class="empty"><h2>${h}</h2><p>${p}</p></div>`;
+  $('#rows').innerHTML = shown.length ? shown.map(f => rowHtml(f, ui.tab)).join('')
+    : all.length ? empty('Ничего не нашлось', 'В этом списке нет такого названия, жанра или комментария.')
+    : ui.tab === 'want' ? empty('Здесь пока пусто', 'Найдите фильм по названию и добавьте его в список.')
+    : empty('Пока ничего не просмотрено', 'Нажмите галочку у фильма в списке «Хочу посмотреть», и он переедет сюда.');
+  bindRows();
+}
+
+function bindRows(items) {
+  view.querySelectorAll('[data-open]').forEach(b => {
+    b.onclick = () => { const id = Number(b.dataset.open); go({ name: 'film', id, film: items && items.find(f => f.id === id) }); };
+  });
+  view.querySelectorAll('[data-done]').forEach(b => { b.onclick = () => { const f = find(Number(b.dataset.done)); move(f, 'seen'); go({ name: 'film', id: f.id }); }; });
+}
+
+function move(f, status) {
+  const old = { status: f.status, seenAt: f.seenAt };
+  f.status = status;
+  f.seenAt = status === 'seen' ? Date.now() : null;
+  save();
+  toast(status === 'seen' ? 'Перенесён в просмотренные' : 'Возвращён в «Хочу посмотреть»', 'Отменить', () => { Object.assign(f, old); save(); render(); });
+}
+
+// ---------- Search ----------
+let typing, searchNo = 0;
+function searchPage() {
+  view.innerHTML = `<div class="screen"><header class="bar back"><button class="icon" id="back" aria-label="Назад">${ICON.back}</button>
+    <input class="field" id="q" type="search" enterkeyhint="search" autocomplete="off" placeholder="Название фильма или сериала" aria-label="Название фильма или сериала" value="${esc(ui.find.q)}">
+    <span style="width:8px"></span></header><div class="scroll" id="found"></div></div>`;
+  $('#back').onclick = back;
+  const input = $('#q');
+  input.oninput = () => {
+    ui.find.q = input.value;
+    clearTimeout(typing);
+    if (input.value.trim().length >= 3) typing = setTimeout(runSearch, 700);
+  };
+  input.onkeydown = e => { if (e.key === 'Enter') { input.blur(); runSearch(); } };
+  fillFound();
+  if (ui.find.items) $('.scroll').scrollTop = ui.find.scroll;
+  else if (Native.hasKey()) input.focus();
+}
+
+async function runSearch() {
+  clearTimeout(typing);
+  const s = ui.find, q = s.q.trim();
+  if (!q || !Native.hasKey() || (s.last === q && !s.error)) return;
+  const no = ++searchNo;
+  s.last = q; s.busy = true; s.error = '';
+  fillFound();
+  try {
+    const items = await searchFilms(q);
+    if (no !== searchNo) return;
+    s.items = items;
+  } catch (e) {
+    if (no !== searchNo) return;
+    s.items = null; s.error = e.message;
+  }
+  s.busy = false; s.scroll = 0;
+  fillFound();
+}
+
+function fillFound() {
+  const box = $('#found'), s = ui.find;
+  if (!box) return;
+  if (!Native.hasKey()) {
+    box.innerHTML = `<div class="empty"><h2>Нужен ключ доступа</h2><p>Он бесплатный и вводится один раз. Без него КиноПоиск не отдаёт данные.</p><button class="btn main" id="key">Ввести ключ</button></div>`;
+    $('#key').onclick = () => go({ name: 'settings' });
+  } else if (s.busy) box.innerHTML = '<div class="empty"><p>Ищу…</p></div>';
+  else if (s.error) {
+    box.innerHTML = `<div class="empty"><h2>Не получилось</h2><p>${esc(s.error)}</p><button class="btn" id="again">Повторить</button></div>`;
+    $('#again').onclick = runSearch;
+  } else if (s.items && !s.items.length) box.innerHTML = '<div class="empty"><h2>Ничего не найдено</h2><p>Попробуйте другое написание или оригинальное название.</p></div>';
+  else if (s.items) { box.innerHTML = s.items.map(f => rowHtml(f, 'search')).join(''); box.scrollTop = 0; bindRows(s.items); }
+  else box.innerHTML = '';
+}
+
+// ---------- Film page ----------
+function filmPage(page) {
+  const mine = find(page.id);
+  const f = mine || page.film;
+  if (!f) { back(); return; }
+  const time = f.len ? (f.len >= 60 ? `${Math.floor(f.len / 60)} ч ${f.len % 60 ? f.len % 60 + ' мин' : ''}` : `${f.len} мин`) : '';
+  const old = $('#film-scroll'), y = old && old.dataset.id === String(f.id) ? old.scrollTop : 0;
+  view.innerHTML = `<div class="screen">
+    <header class="bar back"><button class="icon" id="back" aria-label="Назад">${ICON.back}</button><h1></h1>
+      ${mine ? `<button class="icon" id="del" aria-label="Удалить из картотеки">${ICON.trash}</button>` : ''}</header>
+    <div class="scroll" id="film-scroll" data-id="${f.id}"><article class="film">
+      <div class="film-top">${poster(f)}<div class="info"><h1>${esc(f.name)}</h1>
+        ${f.orig ? `<p class="meta">${esc(f.orig)}</p>` : ''}
+        <p class="meta">${esc([f.year, isSeries(f) ? 'сериал' : '', time.trim()].filter(Boolean).join(' · '))}</p>
+        <div class="scores"><div>${score(f.kp)}<span>КиноПоиск</span></div><div>${score(f.imdb)}<span>IMDb</span></div></div></div></div>
+      ${mine && mine.status === 'seen' ? `<section><h2>Моя оценка</h2><div class="rate">${Array.from({ length: 10 }, (_, i) => `<button data-rate="${i + 1}" aria-pressed="${mine.my === i + 1}">${i + 1}</button>`).join('')}</div></section>` : ''}
+      ${mine ? `<section><h2>Комментарий</h2><textarea class="field" id="note" aria-label="Комментарий" placeholder="${mine.status === 'seen' ? 'Что понравилось или нет' : 'Например, кто посоветовал'}">${esc(mine.note)}</textarea></section>` : ''}
+      <section><h2>Описание</h2><p class="desc">${esc(f.desc || (page.busy ? 'Загружаю…' : 'Описания в базе нет.'))}</p></section>
+      ${f.genres.length || f.countries.length ? `<p class="meta" style="white-space:normal">${esc([f.genres.join(', '), f.countries.join(', ')].filter(Boolean).join(' · '))}</p>` : ''}
+      ${page.error ? `<p class="meta" style="white-space:normal">${esc(page.error)}</p>` : ''}
+      <div class="links"><button class="btn" id="kp">Открыть на КиноПоиске</button></div>
+    </article></div>
+    <div class="foot">${!mine ? '<button class="btn" data-add="seen">Уже смотрел</button><button class="btn main" data-add="want">Хочу посмотреть</button>'
+      : mine.status === 'want' ? `<button class="btn main" id="move">${ICON.check}Посмотрел</button>` : '<button class="btn" id="move">Вернуть в «Хочу посмотреть»</button>'}</div></div>`;
+  $('#film-scroll').scrollTop = y;
+  $('#back').onclick = back;
+  $('#kp').onclick = () => Native.open(`https://www.kinopoisk.ru/film/${f.id}/`);
+  view.querySelectorAll('[data-add]').forEach(b => {
+    b.onclick = () => {
+      const now = Date.now(), status = b.dataset.add;
+      films.push(clean({ ...f, status, added: now, seenAt: status === 'seen' ? now : null, synced: page.fresh ? now : 0 }));
+      save();
+      toast(status === 'seen' ? 'Добавлен в просмотренные' : 'Добавлен в «Хочу посмотреть»');
+      render();
+      if ($('#film-scroll')) $('#film-scroll').scrollTop = 0;
+    };
+  });
+  if (mine) {
+    $('#move').onclick = () => { move(mine, mine.status === 'want' ? 'seen' : 'want'); render(); $('#film-scroll').scrollTop = 0; };
+    $('#del').onclick = () => {
+      films = films.filter(x => x !== mine);
+      save();
+      back();
+      toast('Удалён из картотеки', 'Отменить', () => { if (!find(mine.id)) films.push(mine); save(); render(); });
+    };
+    // Saved while typing, so that nothing is lost if Android closes the app.
+    let t;
+    const store = () => { clearTimeout(t); if (mine.note !== $('#note').value) { mine.note = $('#note').value; save(); } };
+    $('#note').oninput = () => { clearTimeout(t); const v = $('#note').value; t = setTimeout(() => { mine.note = v; save(); }, 400); };
+    $('#note').onblur = store;
+    view.querySelectorAll('[data-rate]').forEach(b => {
+      b.onclick = () => {
+        const n = Number(b.dataset.rate);
+        mine.my = mine.my === n ? null : n;
+        save();
+        view.querySelectorAll('[data-rate]').forEach(x => x.setAttribute('aria-pressed', String(mine.my === Number(x.dataset.rate))));
+      };
+    });
+  }
+  if (!page.asked && Native.hasKey() && !(mine && Date.now() - mine.synced < REFRESH_MS)) { page.asked = true; refresh(page); }
+}
+
+/** The search answer has no IMDb rating, so the full film page is loaded when a film is opened. */
+async function refresh(page) {
+  page.busy = true;
+  try {
+    const full = await loadFilm(page.id);
+    page.fresh = true;
+    const mine = find(page.id);
+    for (const target of [mine, page.film]) {
+      if (!target) continue;
+      for (const [k, v] of Object.entries(full)) if (k !== 'id' && v != null && v !== '' && v.length !== 0 && !(k === 'name' && v === 'Без названия')) target[k] = v;
+    }
+    if (mine) { mine.synced = Date.now(); save(); }
+  } catch (e) { page.error = 'Свежие данные не загрузились. ' + e.message; }
+  page.busy = false;
+  if (top_() !== page) return;
+  const note = $('#note'), typingNote = note && document.activeElement === note;
+  if (typingNote) { // do not disturb typing; the delay lets a tap on another button go through first
+    note.addEventListener('blur', () => setTimeout(() => { if (top_() === page && document.activeElement !== $('#note')) render(); }, 400), { once: true });
+    return;
+  }
+  if (note && find(page.id)) find(page.id).note = note.value;
+  render();
+}
+
+// ---------- Settings ----------
+const update = { text: '', url: '', busy: false };
+function settingsPage() {
+  const has = Native.hasKey();
+  view.innerHTML = `<div class="screen"><header class="bar back"><button class="icon" id="back" aria-label="Назад">${ICON.back}</button><h1>Настройки</h1></header>
+    <div class="scroll"><div class="settings">
+      <section><h2>Ключ КиноПоиска</h2>
+        ${has ? '<p>Ключ сохранён на телефоне. Лимит бесплатного ключа — 500 запросов в сутки.</p>' : `<ol><li>Откройте сайт и зарегистрируйтесь.</li><li>Скопируйте API-ключ из профиля.</li><li>Вставьте его сюда.</li></ol>
+        <button class="btn" id="site">Открыть kinopoiskapiunofficial.tech</button>`}
+        <input class="field" id="key" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Ключ" placeholder="${has ? 'Вставьте новый ключ, чтобы заменить' : 'Вставьте ключ'}">
+        <button class="btn main" id="savekey">Проверить и сохранить</button><p class="status" id="keystatus" role="status"></p></section>
+      <section><h2>Копия картотеки</h2><p>Файл со всеми фильмами, оценками и комментариями. Пригодится при смене телефона.</p>
+        <div class="pair"><button class="btn" id="export">Сохранить</button><button class="btn" id="import">Загрузить</button></div></section>
+      <section><h2>Обновление</h2><p>Установлена версия ${esc(Native.version())}</p><p class="status" id="upstatus" role="status">${esc(update.text)}</p>
+        <button class="btn${update.url ? ' main' : ''}" id="update"${update.busy ? ' disabled' : ''}>${update.url ? 'Скачать и установить' : 'Проверить обновления'}</button></section>
+    </div></div></div>`;
+  $('#back').onclick = back;
+  if ($('#site')) $('#site').onclick = () => Native.open('https://kinopoiskapiunofficial.tech/');
+  $('#savekey').onclick = saveKey;
+  $('#export').onclick = async () => {
+    const r = await request('exportFile', JSON.stringify({ version: 1, films }, null, 1));
+    if (r.status === 200) toast('Копия сохранена'); else if (r.status) toast('Не удалось сохранить файл');
+  };
+  $('#import').onclick = importFile;
+  $('#update').onclick = () => (update.url ? installUpdate() : checkUpdate(true));
+}
+
+async function saveKey() {
+  const key = $('#key').value.trim(), out = $('#keystatus'), btn = $('#savekey');
+  if (!key) { out.textContent = 'Сначала вставьте ключ.'; return; }
+  btn.disabled = true; out.textContent = 'Проверяю…';
+  const r = await request('checkKey', key);
+  btn.disabled = false;
+  if (r.status === 200 || r.status === 402 || r.status === 429) {
+    Native.setKey(key);
+    toast(r.status === 402 ? 'Ключ сохранён, но на сегодня его запросы закончились' : 'Ключ работает, можно искать фильмы');
+    if (top_().name === 'settings') { if (stack.some(p => p.name === 'search')) back(); else render(); }
+  } else out.textContent = r.status === 401 || r.status === 403 ? 'Сервер не принял этот ключ. Проверьте, что он скопирован целиком.' : ERRORS[r.status] || `Сервер ответил ошибкой ${r.status}. Попробуйте позже.`;
+}
+
+async function importFile() {
+  const r = await request('importFile');
+  if (!r.status) return;
+  let list;
+  try { list = JSON.parse(r.body).films.map(clean).filter(Boolean); } catch (e) { toast('Это не файл Кинополки'); return; }
+  const before = films;
+  const fresh = [], ids = new Set(films.map(f => f.id));
+  for (const f of list) if (!ids.has(f.id)) { ids.add(f.id); fresh.push(f); }
+  films = films.concat(fresh);
+  save();
+  toast(fresh.length ? `Добавлено фильмов: ${fresh.length}` : 'Все фильмы из файла уже есть', fresh.length ? 'Отменить' : '', () => { films = before; save(); render(); });
+}
+
+const showUpdate = () => { if (top_().name === 'settings') { const y = $('.scroll').scrollTop, key = $('#key').value; render(); $('.scroll').scrollTop = y; $('#key').value = key; } };
+async function checkUpdate(byHand) {
+  update.busy = true; update.text = 'Проверяю…';
+  if (byHand) showUpdate();
+  const r = await request('releases');
+  update.busy = false; update.url = '';
+  if (r.status === 404) update.text = 'Новых версий пока нет.';
+  else if (r.status !== 200) update.text = 'Не удалось проверить. Попробуйте позже.';
+  else {
+    let newer = [];
+    try {
+      newer = JSON.parse(r.body).filter(x => !x.draft && !x.prerelease).map(x => ({
+        code: Number(String(x.tag_name).split('.').pop()), name: x.name || x.tag_name, notes: (x.body || '').trim(),
+        url: ((x.assets || []).find(a => a.name.endsWith('.apk')) || {}).browser_download_url,
+      })).filter(x => x.code > Native.versionCode() && x.url).sort((a, b) => b.code - a.code);
+    } catch (e) { /* treated as no updates */ }
+    if (newer.length) { update.url = newer[0].url; update.text = newer.map(x => [x.name, x.notes].filter(Boolean).join('\n')).join('\n\n'); }
+    else update.text = 'У вас последняя версия.';
+  }
+  if (!byHand) { if (update.url) toast('Вышла новая версия', 'Открыть', () => go({ name: 'settings' })); else update.text = ''; }
+  if (byHand || update.url) showUpdate();
+}
+async function installUpdate() {
+  update.busy = true; const url = update.url, notes = update.text;
+  update.text = 'Скачиваю…'; showUpdate();
+  const r = await request('install', url);
+  update.busy = false; update.text = r.status === 200 ? notes : 'Не удалось скачать. Попробуйте ещё раз.';
+  showUpdate();
+}
+window.onProgress = p => { const s = $('#upstatus'); if (s && update.busy) s.textContent = `Скачиваю… ${p}%`; };
+
+render();
+if (loadFailed) toast('Файл картотеки повреждён, его копия сохранена отдельно');
+checkUpdate(false);
