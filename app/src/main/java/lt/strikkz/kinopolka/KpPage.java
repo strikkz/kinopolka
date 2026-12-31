@@ -1,6 +1,7 @@
 package lt.strikkz.kinopolka;
 
 import android.graphics.Bitmap;
+import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.View;
@@ -14,7 +15,8 @@ import android.widget.FrameLayout;
 import org.json.JSONTokener;
 
 /**
- * Opens one film's page on kinopoisk.ru, as a browser would, and reads the description from it (assets/kp.js).
+ * Opens a page on kinopoisk.ru, as a browser would, and reads it: a film's page (assets/kp.js)
+ * or a list of search results (assets/kpsearch.js).
  * The page is hidden. If KinoPoisk asks to prove that the visitor is not a robot, the app never tries to pass
  * that by itself: it reports status 409, and the page is shown to the user when they ask for it.
  */
@@ -25,9 +27,8 @@ class KpPage {
     private final MainActivity app;
     private final WebView page;
     private final Handler handler = new Handler(Looper.getMainLooper());
-    private String script;
+    private String code; // what to run in the page
     private int request; // 0 when idle
-    private int film;
     private boolean visible;
     private long until;
 
@@ -62,17 +63,28 @@ class KpPage {
             }
         });
         root.addView(page, 0);
+    }
+
+    private String script(String name) {
         try {
-            script = new String(MainActivity.readAll(app.getAssets().open("kp.js")), "UTF-8");
+            return new String(MainActivity.readAll(app.getAssets().open(name)), "UTF-8");
         } catch (Exception e) {
             throw new RuntimeException(e);
         }
     }
 
-    void load(int request, int film, boolean visible) {
-        if (this.request != 0) finish(0, ""); // only the film opened last is loaded
+    void film(int request, int film, boolean visible) {
+        load(request, "https://www.kinopoisk.ru/film/" + film + "/", script("kp.js") + "(" + film + ")", visible);
+    }
+
+    void search(int request, String query, boolean visible) {
+        load(request, "https://www.kinopoisk.ru/index.php?kp_query=" + Uri.encode(query), script("kpsearch.js"), visible);
+    }
+
+    private void load(int request, String url, String code, boolean visible) {
+        if (this.request != 0) finish(0, ""); // only the page asked for last is loaded
         this.request = request;
-        this.film = film;
+        this.code = code;
         this.visible = visible;
         until = System.currentTimeMillis() + (visible ? VISIBLE_LIMIT : HIDDEN_LIMIT);
         page.getSettings().setBlockNetworkImage(!visible); // only the text is needed
@@ -84,7 +96,7 @@ class KpPage {
             page.bringToFront();
             page.requestFocus();
         }
-        page.loadUrl("https://www.kinopoisk.ru/film/" + film + "/");
+        page.loadUrl(url);
         next(request);
     }
 
@@ -102,7 +114,7 @@ class KpPage {
                     finish(504, "");
                     return;
                 }
-                page.evaluateJavascript(script + "(" + film + ")", new ValueCallback<String>() {
+                page.evaluateJavascript(code, new ValueCallback<String>() {
                     @Override
                     public void onReceiveValue(String json) {
                         if (request != id) return;

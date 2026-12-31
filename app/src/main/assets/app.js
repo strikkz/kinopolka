@@ -119,8 +119,11 @@ const values = (e, prop) => {
 };
 const SERIES = new Set(['Q5398426', 'Q1259759', 'Q581714', 'Q15416', 'Q63952888', 'Q117467246', 'Q526877']);
 
+/** Some names in Wikidata carry a note: «Диспетчер (фильм)». */
+const bare = s => s.replace(/\s*\((?:[^()]*\s)?(?:фильм|сериал|телесериал|мини-сериал|мультфильм|film|TV series|miniseries)(?:[\s,][^()]*)?\)$/i, '') || s;
+
 function fromEntity(e) {
-  const label = l => ((e.labels || {})[l] || {}).value || '';
+  const label = l => bare(((e.labels || {})[l] || {}).value || '');
   const about = l => ((e.descriptions || {})[l] || {}).value || '';
   const title = (values(e, 'P1476')[0] || {}).text || label('en') || label('mul');
   const name = label('ru') || title || 'Без названия';
@@ -130,7 +133,7 @@ function fromEntity(e) {
   const id = Number(values(e, 'P2603')[0]);
   return {
     id, qid: e.id, name, orig: title === name ? '' : title, year: years.length ? String(Math.min(...years)) : '',
-    poster: `https://st.kp.yandex.net/images/film_iphone/iphone360_${id}.jpg`, type: series ? 'TV_SERIES' : 'FILM',
+    poster: posterOf(id), type: series ? 'TV_SERIES' : 'FILM',
     len: minutes.length ? Math.round(Math.max(...minutes)) : null, kp: null, imdb: null, genres: [], countries: [],
     desc: about('ru').replace(/^./, c => c.toUpperCase()), src: '',
   };
@@ -188,6 +191,122 @@ function describe(text) {
   };
   const plot = text.match(/\n==\s*(?:Сюжет|Синопсис|Краткое содержание|О сериале|О фильме)[^=\n]*==\s*\n+(?!=)([^\n]+)/i);
   return [cut(text.split('\n==')[0], 600), plot ? cut(plot[1], 420) : ''].filter(Boolean).join('\n\n');
+}
+
+/** Search on the KinoPoisk site itself; it knows everything, but may ask to prove that you are not a robot. */
+async function siteSearch(q, visible) {
+  const r = await request('kpSearch', q, visible);
+  if (r.status === 409) throw Object.assign(new Error('КиноПоиск просит подтвердить, что вы не робот.'), { check: true });
+  let list = null;
+  try { list = JSON.parse(r.body); } catch (e) { /* handled below */ }
+  if (r.status !== 200 || !Array.isArray(list)) throw new Error('КиноПоиск не ответил. Попробуйте ещё раз.');
+  return list.map(f => ({ ...f, orig: f.orig === f.name ? '' : f.orig, poster: posterOf(f.id), len: null, kp: null, imdb: null, genres: [], countries: [], desc: '' }));
+}
+const posterOf = id => `https://st.kp.yandex.net/images/film_iphone/iphone360_${id}.jpg`;
+
+// ---------- Loading a list of titles ----------
+/* The file has { titles: [{ name, orig, year, series, id? }] }. A title is added only if its name, year and kind all match,
+   everything doubtful is shown to the user. Films already on the shelf are skipped, so a stopped loading can be repeated. */
+const job = { all: [], done: 0, added: 0, missed: [], running: false, error: '', check: false };
+const same = (a, b) => { const x = words(bare(a || '')).join(' '); return !!x && x === words(bare(b || '')).join(' '); };
+const near = (a, b) => Math.abs(parseInt(a, 10) - parseInt(b, 10)) <= 1;
+const pause = ms => new Promise(done => setTimeout(done, ms));
+
+/** Repeats a request that was refused because there were too many of them. */
+async function patiently(run) {
+  for (let i = 0; ; i++) {
+    try { return await run(); } catch (e) { if (e.message !== ERRORS[429] || i > 4) throw e; await pause(4000 * (i + 1)); }
+  }
+}
+
+async function findOpen(t) {
+  const ask = async s => ((await patiently(() => wikidata({ action: 'query', list: 'search', srlimit: 10, srprop: '',
+    srsearch: s.split(/[^\p{L}\p{N}]+/u).filter(Boolean).join(' ') + ' haswbstatement:P2603' }))).query.search || []).map(x => x.title);
+  // With the year first: «Анна» alone has too many namesakes.
+  const ids = [...new Set([...await ask(`${t.orig || t.name} ${t.year}`), ...await ask(t.name), ...(t.orig ? await ask(t.orig) : [])])].slice(0, 25);
+  if (!ids.length) return null;
+  const names = await patiently(() => entities(ids, 'labels|aliases'));
+  const titles = e => [...Object.values(e.labels || {}).map(l => l.value), ...Object.values(e.aliases || {}).flat().map(a => a.value)];
+  const fits = list => list.some(n => same(n, t.name) || same(n, t.orig));
+  const close = ids.filter(id => names[id] && fits(titles(names[id])));
+  const full = await patiently(() => entities((close.length ? close : ids).slice(0, close.length ? 6 : 3), 'labels|descriptions|claims'));
+  const found = Object.values(full).filter(e => {
+    if (!e.claims || !(Number(values(e, 'P2603')[0]) > 0)) return false;
+    const kinds = values(e, 'P31').map(v => v.id), series = kinds.some(k => SERIES.has(k));
+    if (t.series ? !series && kinds.includes('Q11424') : series) return false;
+    if (![...values(e, 'P577'), ...values(e, 'P580')].some(v => near(v.time.slice(1, 5), t.year))) return false;
+    return close.includes(e.id) || fits(values(e, 'P1476').map(v => v.text));
+  });
+  const exact = found.filter(e => ((e.labels || {}).ru || {}).value && same(e.labels.ru.value, t.name));
+  const best = exact.length ? exact : found;
+  return best.length === 1 ? fromEntity(best[0]) : null; // several equal ones: KinoPoisk itself will tell
+}
+
+async function findOnSite(t, visible) {
+  const list = (await siteSearch(`${t.name} ${t.year}`, visible)).filter(f => (f.type === 'TV_SERIES') === t.series && near(f.year, t.year) && (same(f.name, t.name) || same(f.orig, t.orig)));
+  return list.find(f => f.year === t.year) || list[0] || null;
+}
+
+async function addTitle(t, f) {
+  if (!find(f.id)) {
+    const marks = await ratings(f.id);
+    if (!find(f.id)) {
+      films.push(clean({ ...f, ...marks, name: t.name, orig: same(t.orig, t.name) ? '' : t.orig || f.orig, year: t.year, type: t.series ? 'TV_SERIES' : 'FILM', status: 'want', added: t.added }));
+      job.added++;
+      save();
+    }
+  }
+}
+
+function startTitles(list) {
+  const now = Date.now();
+  job.all = list.filter(t => t && typeof t.name === 'string' && t.name && /^\d{4}$/.test(t.year)).map((t, i) => (
+    { name: t.name, orig: typeof t.orig === 'string' ? t.orig : '', year: t.year, series: t.series === true, id: Number.isInteger(t.id) && t.id > 0 ? t.id : 0, added: now - i * 1000 }));
+  job.added = 0;
+  go({ name: 'titles' });
+  runTitles(job.all, false);
+}
+
+async function runTitles(list, visible) {
+  Object.assign(job, { running: true, error: '', check: false, missed: [], done: 0, total: list.length });
+  drawTitles();
+  const has = t => films.some(f => (t.id && f.id === t.id) || (isSeries(f) === t.series && near(f.year, t.year) && (same(f.name, t.name) || (t.orig && same(f.orig, t.orig)))));
+  const queue = list.slice(), hard = [];
+  const worker = async () => {
+    for (let t; !job.error && (t = queue.shift());) {
+      try {
+        if (!has(t)) {
+          const f = t.id ? { id: t.id, poster: posterOf(t.id) } : await findOpen(t);
+          if (!f) { hard.push(t); continue; }
+          await addTitle(t, f);
+        }
+        job.done++;
+      } catch (e) { queue.unshift(t); job.error = e.message; }
+      drawTitles();
+    }
+  };
+  await Promise.all([worker(), worker(), worker()]);
+  // One page at a time and without hurry: KinoPoisk does not like haste.
+  hard.sort((a, b) => b.added - a.added);
+  let show = visible;
+  while (hard.length && !job.error && !job.check) {
+    const t = hard[0];
+    try {
+      const f = await findOnSite(t, show);
+      show = false;
+      if (f) { await addTitle(t, f); job.done++; } else job.missed.push(t);
+      hard.shift();
+      drawTitles();
+      if (hard.length) await pause(1200);
+    } catch (e) {
+      if (e.check) job.check = true;
+      else { job.missed.push(t); hard.shift(); }
+    }
+  }
+  job.missed.push(...hard, ...queue);
+  job.running = false;
+  drawTitles();
+  if (top_().name !== 'titles') toast(job.missed.length ? `Добавлено: ${job.added}. Не найдено: ${job.missed.length}` : `Добавлено: ${job.added}`, 'Открыть', () => go({ name: 'titles' }));
 }
 
 // ---------- Helpers ----------
@@ -254,7 +373,7 @@ function back() {
   return true;
 }
 window.onBack = back;
-function render() { ({ list: listPage, search: searchPage, film: filmPage, settings: settingsPage })[top_().name](top_()); }
+function render() { ({ list: listPage, search: searchPage, film: filmPage, settings: settingsPage, titles: titlesPage })[top_().name](top_()); }
 
 // ---------- My films ----------
 const SORTS = {
@@ -390,7 +509,7 @@ async function runSearch() {
   const s = ui.find, q = s.q.trim();
   if (!q || (s.last === q && !s.error)) return;
   const no = ++searchNo;
-  s.last = q; s.busy = true; s.error = '';
+  s.last = q; s.busy = true; s.error = ''; s.site = false; s.check = false;
   fillFound();
   try {
     const items = await searchFilms(q);
@@ -399,6 +518,24 @@ async function runSearch() {
   } catch (e) {
     if (no !== searchNo) return;
     s.items = null; s.error = e.message;
+  }
+  s.busy = false; s.scroll = 0;
+  fillFound();
+}
+
+/** The same search on the KinoPoisk site: it finds rare and brand new titles. */
+async function runSite(visible) {
+  const s = ui.find, no = ++searchNo;
+  Object.assign(s, { busy: true, error: '', check: false });
+  fillFound();
+  try {
+    const items = await siteSearch(s.q.trim(), visible);
+    await Promise.all(items.map(async f => Object.assign(f, await ratings(f.id))));
+    if (no !== searchNo) return;
+    Object.assign(s, { items, site: true });
+  } catch (e) {
+    if (no !== searchNo) return;
+    Object.assign(s, { items: null, error: e.message, check: !!e.check, last: '' });
   }
   s.busy = false; s.scroll = 0;
   fillFound();
@@ -414,6 +551,11 @@ function fillFound() {
   } else if (s.items && !s.items.length) box.innerHTML = '<div class="empty"><h2>Ничего не найдено</h2><p>Попробуйте написать иначе или введите оригинальное название.</p></div>';
   else if (s.items) { box.innerHTML = s.items.map(rowHtml).join(''); box.scrollTop = 0; bindRows(s.items); }
   else box.innerHTML = '';
+  if (s.items && !s.site && !s.busy && !s.error) {
+    box.insertAdjacentHTML('beforeend', '<div class="stack" style="padding:16px 0"><button class="btn" id="site">Искать на КиноПоиске</button></div>');
+    $('#site').onclick = () => runSite(false);
+  }
+  if (s.error && s.check) { $('#again').textContent = 'Открыть проверку'; $('#again').onclick = () => runSite(true); }
 }
 
 // ---------- Film page ----------
@@ -564,12 +706,35 @@ function redraw(page) {
   render();
 }
 
+// ---------- Page of the list being loaded ----------
+function titlesPage() {
+  view.innerHTML = `<div class="screen"><div class="scroll" id="titles"></div><div class="veil"></div>
+    <header class="bar back glass"><div class="bar-line"><button class="icon" id="back" aria-label="Назад">${ICON.back}</button><h1>Загрузка списка</h1></div></header></div>`;
+  $('#back').onclick = back;
+  drawTitles();
+}
+function drawTitles() {
+  const box = $('#titles');
+  if (!box) return;
+  const left = job.missed.length;
+  box.innerHTML = `<div class="settings"><section><h2>${job.running ? `Ищу: ${job.done} из ${job.total}` : 'Готово'}</h2>
+      ${job.running ? `<progress max="${job.total}" value="${job.done}"></progress><p>Не закрывайте приложение. Если остановится, загрузите тот же файл ещё раз: добавленное не повторится.</p>` : ''}
+      <p class="status">Добавлено: ${job.added}</p>
+      ${job.error ? `<p class="status">${esc(job.error)}</p>` : ''}${job.check ? '<p class="status">КиноПоиск просит подтвердить, что вы не робот. Пройдите проверку, и поиск продолжится.</p>' : ''}
+      ${!job.running && left ? `<button class="btn main" id="retry">${job.check ? 'Открыть проверку' : job.error ? 'Продолжить' : 'Поискать ещё раз'}</button>` : ''}</section>
+    ${!job.running && left ? `<section><h2>Не найдено: ${left}</h2><p>Нажмите на название, чтобы найти вручную.</p>${job.missed.map((t, i) => `<button class="btn" data-miss="${i}">${esc(t.name)}, ${t.year}</button>`).join('')}</section>` : ''}</div>`;
+  if ($('#retry')) $('#retry').onclick = () => runTitles(job.missed, job.check);
+  box.querySelectorAll('[data-miss]').forEach(b => {
+    b.onclick = () => { ui.find = { q: job.missed[b.dataset.miss].name, items: null, error: '', busy: false, scroll: 0 }; go({ name: 'search' }); runSearch(); };
+  });
+}
+
 // ---------- Settings ----------
 const update = { text: '', url: '', busy: false };
 function settingsPage() {
   const has = Native.hasKey();
   view.innerHTML = `<div class="screen"><div class="scroll"><div class="settings">
-      <section><h2>Копия картотеки</h2><p>Файл со всеми фильмами, оценками и комментариями. Пригодится при смене телефона.</p>
+      <section><h2>Копия картотеки</h2><p>Файл со всеми фильмами, оценками и комментариями. Пригодится при смене телефона. Список названий загружается этой же кнопкой.</p>
         <div class="pair"><button class="btn" id="export">Сохранить</button><button class="btn" id="import">Загрузить</button></div></section>
       <section><h2>Обновление</h2><p>Установлена версия ${esc(Native.version())}</p><p class="status" id="upstatus" role="status">${esc(update.text)}</p>
         <button class="btn${update.url ? ' main' : ''}" id="update"${update.busy ? ' disabled' : ''}>${update.url ? 'Скачать и установить' : 'Проверить обновления'}</button></section>
@@ -608,6 +773,13 @@ async function importFile() {
   const r = await request('importFile');
   if (!r.status) return;
   let list;
+  try {
+    const titles = JSON.parse(r.body).titles;
+    if (Array.isArray(titles)) {
+      if (job.running) toast('Предыдущий список ещё загружается'); else startTitles(titles);
+      return;
+    }
+  } catch (e) { /* not a list of titles */ }
   try { list = JSON.parse(r.body).films.map(clean).filter(Boolean); } catch (e) { toast('Это не файл Кинополки'); return; }
   const before = films;
   const fresh = [], ids = new Set(films.map(f => f.id));

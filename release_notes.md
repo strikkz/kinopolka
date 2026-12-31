@@ -1,4 +1,2 @@
-- New light "glass" design: a wall of posters, three in a row, with floating glass panels.
-- The film page opens over a large, sharp poster.
-- Press and hold a poster in the "want to watch" list to mark the film as watched.
-- Watched films show your own mark on the poster. Sorting and search in the list open with a button in the top panel.
+- Load a whole list of titles from a file: the app finds each one by name, year and kind, and shows what it could not find.
+- New button "Search on KinoPoisk" in the search: it finds rare and brand new titles.

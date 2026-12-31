@@ -319,7 +319,20 @@ public class MainActivity extends Activity {
                 public void run() {
                     if (isDestroyed()) return;
                     if (kp == null) kp = new KpPage(MainActivity.this, root);
-                    kp.load(id, film, visible);
+                    kp.film(id, film, visible);
+                }
+            });
+        }
+
+        /** KinoPoisk's own search, for titles that the open sources do not have. */
+        @JavascriptInterface
+        public void kpSearch(final int id, final String query, final boolean visible) {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    if (isDestroyed()) return;
+                    if (kp == null) kp = new KpPage(MainActivity.this, root);
+                    kp.search(id, query, visible);
                 }
             });
         }

@@ -7,6 +7,7 @@ An Android app that keeps the films you want to watch and the ones you have alre
 - Two lists on each shelf, "want to watch" and "watched"; press and hold a poster to mark a film as watched.
 - Your own 1–10 rating and a comment for each film.
 - Sorting and search inside the lists; saved films are available offline.
+- Loading a list of titles from a file: `{"titles": [{"name": "…", "orig": "…", "year": "1999", "series": false}]}`. Each title is found automatically by name, year and kind.
 - Backup to a file and restore from it.
 - In-app updates from the Releases page of this repository.
 
