@@ -48,6 +48,7 @@ public class MainActivity extends Activity {
     private String exportText;
     private FrameLayout root;
     private KpPage kp;
+    volatile int topInset, bottomInset; // system bars, in pixels
 
     @Override
     protected void onCreate(Bundle state) {
@@ -55,7 +56,7 @@ public class MainActivity extends Activity {
         prefs = getSharedPreferences("settings", MODE_PRIVATE);
         data = new AtomicFile(new File(getFilesDir(), "films.json"));
 
-        int bg = Color.rgb(0x0f, 0x17, 0x19);
+        int bg = Color.rgb(0xf3, 0xf8, 0xf9);
         web = new WebView(this);
         web.setBackgroundColor(bg);
         WebSettings s = web.getSettings();
@@ -74,13 +75,20 @@ public class MainActivity extends Activity {
         root = new FrameLayout(this);
         root.setBackgroundColor(bg);
         root.addView(web);
-        // Android 15+ draws under the system bars: keep clear of them and of the keyboard.
+        // Dark icons in the system bars (8192 and 16 are the "light status bar" and "light navigation bar" flags).
+        root.setSystemUiVisibility(8192 | 16);
+        // Android 15+ draws under the system bars: the page moves its panels away from them by itself.
+        // The keyboard makes the page smaller.
         root.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
             @Override
             @SuppressWarnings("deprecation")
             public WindowInsets onApplyWindowInsets(View v, WindowInsets in) {
-                v.setPadding(in.getSystemWindowInsetLeft(), in.getSystemWindowInsetTop(),
-                        in.getSystemWindowInsetRight(), in.getSystemWindowInsetBottom());
+                int bottom = in.getSystemWindowInsetBottom();
+                boolean keyboard = bottom > in.getStableInsetBottom();
+                v.setPadding(in.getSystemWindowInsetLeft(), 0, in.getSystemWindowInsetRight(), keyboard ? bottom : 0);
+                topInset = in.getSystemWindowInsetTop();
+                bottomInset = keyboard ? 0 : bottom;
+                js("window.setInsets && setInsets(" + insetsText() + ")");
                 return in.consumeSystemWindowInsets();
             }
         });
@@ -106,6 +114,11 @@ public class MainActivity extends Activity {
         if (kp != null) kp.destroy();
         web.destroy();
         super.onDestroy();
+    }
+
+    private String insetsText() {
+        float density = getResources().getDisplayMetrics().density;
+        return Math.round(topInset / density) + "," + Math.round(bottomInset / density);
     }
 
     /** Sends the answer for request `id` back to app.js. */
@@ -244,6 +257,34 @@ public class MainActivity extends Activity {
                 if (out != null) data.failWrite(out);
                 return false;
             }
+        }
+
+        @JavascriptInterface
+        public String insets() {
+            return insetsText();
+        }
+
+        /** Address of the 600x900 poster: KinoPoisk's short poster address leads to a 360-pixel one next to it. */
+        @JavascriptInterface
+        public void bigPoster(final int id, final int film) {
+            io.execute(new Runnable() {
+                @Override
+                public void run() {
+                    HttpURLConnection c = null;
+                    String url = "";
+                    try {
+                        c = connect("https://st.kp.yandex.net/images/film_iphone/iphone360_" + film + ".jpg");
+                        c.setRequestMethod("HEAD");
+                        if (c.getResponseCode() == 200) url = c.getURL().toString();
+                    } catch (Exception ignored) {
+                        // the small poster stays
+                    } finally {
+                        if (c != null) c.disconnect();
+                    }
+                    boolean known = url.matches("https://avatars\\.mds\\.yandex\\.net/get-kinopoisk-image/[\\w/-]+/360");
+                    answer(id, known ? 200 : 404, known ? url.substring(0, url.length() - 3) + "600x900" : "");
+                }
+            });
         }
 
         @JavascriptInterface

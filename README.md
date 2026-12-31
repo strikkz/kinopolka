@@ -4,7 +4,7 @@ An Android app that keeps the films you want to watch and the ones you have alre
 
 - Search by title: description, KinoPoisk and IMDb ratings, year, genres, poster.
 - Separate shelves for films and TV series.
-- Two lists on each shelf, "want to watch" and "watched"; move a film between them in one tap.
+- Two lists on each shelf, "want to watch" and "watched"; press and hold a poster to mark a film as watched.
 - Your own 1–10 rating and a comment for each film.
 - Sorting and search inside the lists; saved films are available offline.
 - Backup to a file and restore from it.

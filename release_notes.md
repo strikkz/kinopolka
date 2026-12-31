@@ -1,3 +1,4 @@
-- The film page now shows the same text as KinoPoisk: the short line on top and the full description.
-- Genres, countries and the age limit are also taken from KinoPoisk.
-- Films saved earlier get the new data when you open them.
+- New light "glass" design: a wall of posters, three in a row, with floating glass panels.
+- The film page opens over a large, sharp poster.
+- Press and hold a poster in the "want to watch" list to mark the film as watched.
+- Watched films show your own mark on the poster. Sorting and search in the list open with a button in the top panel.

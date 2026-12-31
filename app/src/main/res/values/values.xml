@@ -1,12 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Кинополка</string>
-    <color name="bg">#0F1719</color>
-    <color name="icon_bg">#18262A</color>
-    <style name="AppTheme" parent="@android:style/Theme.Material.NoActionBar">
+    <color name="bg">#F3F8F9</color>
+    <color name="icon_bg">#DDF0F3</color>
+    <style name="AppTheme" parent="@android:style/Theme.Material.Light.NoActionBar">
         <item name="android:windowBackground">@color/bg</item>
         <item name="android:statusBarColor">@color/bg</item>
         <item name="android:navigationBarColor">@color/bg</item>
-        <item name="android:colorAccent">#FF8A66</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:colorAccent">#0B6E83</item>
     </style>
 </resources>

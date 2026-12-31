@@ -77,6 +77,9 @@ class KpPage {
         until = System.currentTimeMillis() + (visible ? VISIBLE_LIMIT : HIDDEN_LIMIT);
         page.getSettings().setBlockNetworkImage(!visible); // only the text is needed
         if (visible) {
+            FrameLayout.LayoutParams place = (FrameLayout.LayoutParams) page.getLayoutParams();
+            place.setMargins(0, app.topInset, 0, app.bottomInset);
+            page.setLayoutParams(place);
             page.setVisibility(View.VISIBLE);
             page.bringToFront();
             page.requestFocus();
