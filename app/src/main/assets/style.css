@@ -33,6 +33,10 @@ svg { display: block; width: 24px; height: 24px; fill: none; stroke: currentColo
 .bar h1 { flex: 1; min-width: 0; font: 800 28px/1.1 var(--head); }
 .icon { width: 48px; height: 48px; display: grid; place-items: center; border-radius: 12px; flex: none; color: var(--text); }
 
+.shelves { flex: 1; min-width: 0; display: flex; gap: 18px; }
+.shelf { min-height: 48px; font: 800 28px/1.1 var(--head); color: #71878a; }
+.shelf[aria-pressed=true] { color: var(--text); }
+
 /* Card-index dividers */
 .tabs { display: flex; padding: 0 12px; gap: 4px; }
 .tab { flex: 1; min-height: 48px; padding: 8px 10px; border-radius: 12px 12px 0 0; font: 700 18px/1.1 var(--head); color: var(--dim); background: #142023; white-space: nowrap; }

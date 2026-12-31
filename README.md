@@ -3,7 +3,8 @@
 An Android app that keeps the films you want to watch and the ones you have already seen. The interface is in Russian.
 
 - Search by title: description, KinoPoisk and IMDb ratings, year, genres, poster.
-- Two lists, "want to watch" and "watched"; move a film between them in one tap.
+- Separate shelves for films and TV series.
+- Two lists on each shelf, "want to watch" and "watched"; move a film between them in one tap.
 - Your own 1–10 rating and a comment for each film.
 - Sorting and search inside the lists; saved films are available offline.
 - Backup to a file and restore from it.

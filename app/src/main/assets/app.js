@@ -41,7 +41,7 @@ function clean(f) {
   return {
     id, name: str(f.name) || 'Без названия', orig: str(f.orig), year: str(f.year), poster: str(f.poster), type: str(f.type),
     len: num(f.len), kp: num(f.kp), imdb: num(f.imdb), genres: list(f.genres), countries: list(f.countries), desc: str(f.desc),
-    qid: /^Q\d+$/.test(f.qid) ? f.qid : '', src: f.src === 'kp' || f.src === 'wiki' ? f.src : '',
+    qid: /^Q\d+$/.test(f.qid) ? f.qid : '', shelf: f.shelf === 'film' || f.shelf === 'series' ? f.shelf : '', src: f.src === 'kp' || f.src === 'wiki' ? f.src : '',
     status: f.status === 'seen' ? 'seen' : 'want', my: my >= 1 && my <= 10 ? Math.round(my) : null, note: str(f.note),
     added: num(f.added) || Date.now(), seenAt: num(f.seenAt), synced: num(f.synced) || 0,
   };
@@ -202,7 +202,10 @@ const ICON = {
 };
 const tone = n => (n >= 7 ? 'good' : n >= 5 ? 'mid' : 'bad');
 const score = n => (n == null ? '<b>—</b>' : `<b class="${tone(n)}">${n.toFixed(1)}</b>`);
-const isSeries = f => /SERIES|SHOW/.test(f.type);
+// The shelf follows the type in the database, unless the user has moved the title by hand (f.shelf).
+const shelfOf = f => f.shelf || (/SERIES|SHOW/.test(f.type) ? 'series' : 'film');
+const isSeries = f => shelfOf(f) === 'series';
+const SHELVES = { film: 'Фильмы', series: 'Сериалы' };
 const poster = f => `<span class="poster"><span>${esc(f.name)}</span>${/^https:/.test(f.poster) ? `<img src="${esc(f.poster)}" alt="" loading="lazy">` : ''}</span>`;
 // A poster that failed to load is removed, the film name under it stays visible.
 document.addEventListener('error', e => { if (e.target.tagName === 'IMG') e.target.remove(); }, true);
@@ -218,14 +221,14 @@ function toast(text, action, run) {
 }
 
 // ---------- Navigation ----------
-const ui = { tab: 'want', q: '', sort: { want: 'added', seen: 'added' }, scroll: { want: 0, seen: 0 }, find: { q: '', items: null, error: '', busy: false, scroll: 0 } };
+const ui = { shelf: 'film', tab: 'want', q: '', sort: { want: 'added', seen: 'added' }, scroll: {}, find: { q: '', items: null, error: '', busy: false, scroll: 0 } };
 let stack = [{ name: 'list' }];
 const top_ = () => stack[stack.length - 1];
 
 function keepScroll() {
   const s = $('.scroll');
   if (!s) return;
-  if (top_().name === 'list') ui.scroll[ui.tab] = s.scrollTop;
+  if (top_().name === 'list') ui.scroll[ui.shelf + ui.tab] = s.scrollTop;
   if (top_().name === 'search') ui.find.scroll = s.scrollTop;
 }
 function go(page) { keepScroll(); stack.push(page); render(); }
@@ -251,7 +254,7 @@ const SORTS = {
 
 function rowHtml(f, mode) {
   const saved = mode === 'search' && find(f.id);
-  const meta = [f.year, mode === 'search' ? f.orig : '', isSeries(f) ? 'сериал' : '', f.genres.slice(0, 2).join(', ')].filter(Boolean).join(' · ');
+  const meta = [f.year, mode === 'search' ? f.orig : '', mode === 'search' && isSeries(f) ? 'сериал' : '', f.genres.slice(0, 2).join(', ')].filter(Boolean).join(' · ');
   const marks = mode === 'search'
     ? `<span>КП ${score(f.kp)}</span>${Native.hasKey() ? '' : `<span>IMDb ${score(f.imdb)}</span>`}${saved ? `<span class="saved">${saved.status === 'seen' ? 'Просмотрен' : 'В списке'}</span>` : ''}`
     : `<span>КП ${score(f.kp)}</span><span>IMDb ${score(f.imdb)}</span>${f.my ? `<span class="mine">Моя <b>${f.my}</b></span>` : ''}`;
@@ -262,23 +265,25 @@ function rowHtml(f, mode) {
 }
 
 function listPage() {
-  const count = s => films.filter(f => f.status === s).length;
+  const count = s => films.filter(f => f.status === s && shelfOf(f) === ui.shelf).length;
+  const shelf = id => `<button class="shelf" data-shelf="${id}" aria-pressed="${ui.shelf === id}">${SHELVES[id]}</button>`;
   const tab = (id, label) => `<button class="tab" role="tab" data-tab="${id}" aria-selected="${ui.tab === id}">${label}<b>${count(id)}</b></button>`;
   const sorts = Object.entries(SORTS).filter(([k]) => k !== 'my' || ui.tab === 'seen');
   view.innerHTML = `<div class="screen">
-    <header class="bar"><h1>Кинополка</h1><button class="icon" id="gear" aria-label="Настройки">${ICON.gear}</button></header>
+    <header class="bar"><div class="shelves" role="group" aria-label="Полка">${shelf('film')}${shelf('series')}</div><button class="icon" id="gear" aria-label="Настройки">${ICON.gear}</button></header>
     <div class="tabs" role="tablist">${tab('want', 'Хочу посмотреть')}${tab('seen', 'Просмотрено')}</div>
     <div class="drawer">
       ${count(ui.tab) ? `<div class="tools"><input class="field" id="filter" type="search" placeholder="Найти в списке" aria-label="Найти в списке" value="${esc(ui.q)}">
         <select class="field" id="sort" aria-label="Порядок">${sorts.map(([k, v]) => `<option value="${k}"${ui.sort[ui.tab] === k ? ' selected' : ''}>${v[0]}</option>`).join('')}</select></div>` : ''}
       <div class="scroll" id="rows"></div>
-      <div class="foot"><button class="btn main" id="add">${ICON.search}Найти фильм</button></div>
+      <div class="foot"><button class="btn main" id="add">${ICON.search}${ui.shelf === 'series' ? 'Найти сериал' : 'Найти фильм'}</button></div>
     </div></div>`;
   fillRows();
-  $('.scroll').scrollTop = ui.scroll[ui.tab];
+  $('.scroll').scrollTop = ui.scroll[ui.shelf + ui.tab] || 0;
   $('#gear').onclick = () => go({ name: 'settings' });
   $('#add').onclick = () => { ui.find = { q: '', items: null, error: '', busy: false, scroll: 0 }; go({ name: 'search' }); };
   view.querySelectorAll('[data-tab]').forEach(b => { b.onclick = () => { keepScroll(); ui.tab = b.dataset.tab; ui.q = ''; render(); }; });
+  view.querySelectorAll('[data-shelf]').forEach(b => { b.onclick = () => { keepScroll(); ui.shelf = b.dataset.shelf; ui.q = ''; render(); }; });
   if ($('#filter')) {
     $('#filter').oninput = e => { ui.q = e.target.value; fillRows(); };
     $('#sort').onchange = e => { ui.sort[ui.tab] = e.target.value; fillRows(); $('.scroll').scrollTop = 0; };
@@ -286,15 +291,16 @@ function listPage() {
 }
 
 function fillRows() {
-  const all = films.filter(f => f.status === ui.tab);
+  const all = films.filter(f => f.status === ui.tab && shelfOf(f) === ui.shelf);
+  const series = ui.shelf === 'series';
   const q = ui.q.trim().toLowerCase();
   const text = f => [f.name, f.orig, f.year, f.note, ...f.genres].join(' ').toLowerCase();
   const shown = all.filter(f => !q || text(f).includes(q)).sort(SORTS[ui.sort[ui.tab]][1]);
   const empty = (h, p) => `<div class="empty"><h2>${h}</h2><p>${p}</p></div>`;
   $('#rows').innerHTML = shown.length ? shown.map(f => rowHtml(f, ui.tab)).join('')
     : all.length ? empty('Ничего не нашлось', 'В этом списке нет такого названия, жанра или комментария.')
-    : ui.tab === 'want' ? empty('Здесь пока пусто', 'Найдите фильм по названию и добавьте его в список.')
-    : empty('Пока ничего не просмотрено', 'Нажмите галочку у фильма в списке «Хочу посмотреть», и он переедет сюда.');
+    : ui.tab === 'want' ? empty('Здесь пока пусто', `Найдите ${series ? 'сериал' : 'фильм'} по названию и добавьте его в список.`)
+    : empty('Пока ничего не просмотрено', `Нажмите галочку у ${series ? 'сериала' : 'фильма'} в списке «Хочу посмотреть», и он переедет сюда.`);
   bindRows();
 }
 
@@ -386,6 +392,7 @@ function filmPage(page) {
       ${f.genres.length || f.countries.length ? `<p class="meta" style="white-space:normal">${esc([f.genres.join(', '), f.countries.join(', ')].filter(Boolean).join(' · '))}</p>` : ''}
       ${page.error ? `<p class="meta" style="white-space:normal">${esc(page.error)}</p>` : ''}
       <div class="links"><button class="btn" id="kp">Открыть на КиноПоиске</button></div>
+      ${mine ? `<button class="btn" id="shelf">Переставить на полку «${SHELVES[isSeries(f) ? 'film' : 'series']}»</button>` : ''}
     </article></div>
     <div class="foot">${!mine ? '<button class="btn" data-add="seen">Уже смотрел</button><button class="btn main" data-add="want">Хочу посмотреть</button>'
       : mine.status === 'want' ? `<button class="btn main" id="move">${ICON.check}Посмотрел</button>` : '<button class="btn" id="move">Вернуть в «Хочу посмотреть»</button>'}</div></div>`;
@@ -398,13 +405,21 @@ function filmPage(page) {
       const now = Date.now(), status = b.dataset.add;
       films.push(clean({ ...f, status, added: now, seenAt: status === 'seen' ? now : null, synced: page.fresh ? now : 0 }));
       save();
-      toast(status === 'seen' ? 'Добавлен в просмотренные' : 'Добавлен в «Хочу посмотреть»');
+      ui.shelf = shelfOf(f); ui.tab = status; ui.q = '';
+      toast(`Добавлен: ${SHELVES[ui.shelf]}, «${status === 'seen' ? 'Просмотрено' : 'Хочу посмотреть'}»`);
       render();
       if ($('#film-scroll')) $('#film-scroll').scrollTop = 0;
     };
   });
   if (mine) {
     $('#move').onclick = () => { move(mine, mine.status === 'want' ? 'seen' : 'want'); render(); $('#film-scroll').scrollTop = 0; };
+    $('#shelf').onclick = () => {
+      mine.shelf = isSeries(mine) ? 'film' : 'series';
+      ui.shelf = mine.shelf; ui.q = '';
+      save();
+      render();
+      toast(`Теперь на полке «${SHELVES[mine.shelf]}»`);
+    };
     $('#del').onclick = () => {
       films = films.filter(x => x !== mine);
       save();

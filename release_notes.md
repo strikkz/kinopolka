@@ -2,3 +2,4 @@
 - Search results show the original title and the IMDb rating, and typos are forgiven.
 - A Kinopoisk Api Unofficial key is now optional.
 - Descriptions come from the film's page on KinoPoisk; Wikipedia is used when there is none.
+- Films and TV series are kept on separate shelves; a title can be moved to the other shelf by hand.

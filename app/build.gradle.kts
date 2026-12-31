@@ -2,9 +2,9 @@ plugins {
     id("com.android.application")
 }
 
-// 1.1 to 1.3 were built by hand, so the first build on GitHub is 1.4.
+// 1.1 to 1.4 were built by hand, so the first build on GitHub is 1.5.
 // Each automatic build on GitHub gets a higher version number, so the phone accepts it as an update.
-val buildNumber = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull()?.plus(3) ?: 3
+val buildNumber = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull()?.plus(4) ?: 4
 
 android {
     namespace = "lt.strikkz.kinopolka"
