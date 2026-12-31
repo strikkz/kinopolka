@@ -209,6 +209,65 @@ async function wikiPeople(e) {
   return { directors: directors.map(one).filter(Boolean), actors: actors.map(one).filter(Boolean) };
 }
 
+/** Wikidata's genres and countries in KinoPoisk's words, so that both can stand in one filter. */
+const GENRES = [[/биограф/, 'биография'], [/боевик|экшен|экшн|боевых искусств|супергеро/, 'боевик'], [/вестерн/, 'вестерн'], [/военн/, 'военный'], [/детектив|полицейск|whodunit/, 'детектив'],
+  [/детск/, 'детский'], [/документ/, 'документальный'], [/(?<!мело)драм/, 'драма'], [/истори|костюмир/, 'история'], [/комед|чёрный юмор|пароди|сатир|ситком/, 'комедия'], [/короткометр/, 'короткометражка'],
+  [/кримин|гангстер|ограблен|мафи/, 'криминал'], [/мелодрам|романтич/, 'мелодрама'], [/мюзикл/, 'мюзикл'], [/^музыка(?:льный фильм)?$/, 'музыка'], [/мульт|анимаци/, 'мультфильм'], [/аниме/, 'аниме'],
+  [/приключ/, 'приключения'], [/реальное тв|реалити/, 'реальное ТВ'], [/семейн/, 'семейный'], [/спорт/, 'спорт'], [/триллер|саспенс/, 'триллер'], [/ужас|хоррор|слэшер/, 'ужасы'],
+  [/фантаст|киберпанк|антиутоп|постапокал/, 'фантастика'], [/нуар/, 'фильм-нуар'], [/фэнтез/, 'фэнтези']];
+const genresOf = f => f.kpData ? f.genres : [...new Set(f.genres.flatMap(g => GENRES.filter(([re]) => re.test(g.toLowerCase())).map(x => x[1])))];
+const COUNTRIES = { 'Соединённые Штаты Америки': 'США', 'Республика Корея': 'Корея Южная', 'Южная Корея': 'Корея Южная', 'Китайская Народная Республика': 'Китай', 'Королевство Нидерланды': 'Нидерланды', 'Датское королевство': 'Дания', 'Королевство Дания': 'Дания', 'ФРГ': 'Германия (ФРГ)' };
+const countriesOf = f => [...new Set(f.countries.map(c => COUNTRIES[c] || c))];
+
+/** Genres and countries for films loaded as a list: from Wikidata by twenty at a time; the rest, slowly, from their pages on KinoPoisk. */
+let filling = false;
+async function fillGenres() {
+  if (filling || job.running) return;
+  filling = true;
+  try {
+    const bare = films.filter(f => f.id > 0 && !f.genres.length && !f.kpData);
+    for (let i = 0; i < bare.length; i += 20) {
+      const part = bare.slice(i, i + 20);
+      const ids = ((await patiently(() => wikidata({ action: 'query', list: 'search', srlimit: 50, srprop: '', srsearch: 'haswbstatement:' + part.map(f => 'P2603=' + f.id).join('|') }))).query.search || []).map(x => x.title);
+      if (!ids.length) continue;
+      const found = Object.values(await patiently(() => entities(ids, 'claims'))).filter(e => e.claims);
+      const used = [...new Set(found.flatMap(e => [...values(e, 'P136'), ...values(e, 'P495')].map(v => v.id)))], names = {};
+      for (let n = 0; n < used.length; n += 50) Object.assign(names, await patiently(() => entities(used.slice(n, n + 50), 'labels')));
+      const label = v => (((names[v.id] || {}).labels || {}).ru || {}).value || '';
+      for (const e of found) {
+        const f = find(Number(values(e, 'P2603')[0]));
+        if (!f || f.genres.length || f.kpData) continue; // deleted, or read from KinoPoisk meanwhile
+        f.genres = genresOf({ genres: values(e, 'P136').map(label).filter(Boolean) }).slice(0, 5);
+        if (!f.countries.length) f.countries = countriesOf({ countries: values(e, 'P495').map(label).filter(Boolean) });
+        if (!f.qid) f.qid = e.id;
+      }
+      save();
+      showFilled();
+    }
+    let failed = 0;
+    for (const f of films.filter(x => x.id > 0 && !x.genres.length && !x.kpData)) {
+      await pause(RETRY * 2);
+      while (top_().name !== 'list') await pause(RETRY); // the page of a film being looked at comes first
+      if (job.running || failed > 2) break;
+      if (!find(f.id) || f.kpData) continue;
+      const answer = await request('kpText', f.id, false);
+      if (answer.status === 409) break; // KinoPoisk wants a check: not worth bothering the user for this
+      let data = null;
+      try { data = JSON.parse(answer.body); } catch (e) { /* not read */ }
+      if (answer.status !== 200 || !data) { failed++; continue; }
+      failed = 0;
+      apply({ id: f.id, film: null }, { ...data, kpData: true, kpVer: data.desc ? KP_VERSION : 0, ...(data.desc ? { src: 'kp' } : {}) });
+      showFilled();
+    }
+  } catch (e) { /* no connection: next time */ }
+  filling = false;
+}
+function showFilled() {
+  if (top_().name !== 'list') return;
+  if (ui.genre || ui.country) { const y = $('.scroll').scrollTop; fillRows(); $('.scroll').scrollTop = y; }
+  if (document.activeElement !== $('#genre') && document.activeElement !== $('#country')) fillFilters();
+}
+
 async function openFilm(f) {
   const marks = ratings(f.id);
   if (!f.qid) return marks;
@@ -222,8 +281,8 @@ async function openFilm(f) {
     genres.length + countries.length ? entities([...new Set([...genres, ...countries])].slice(0, 50), 'labels').catch(() => ({})) : {},
   ]);
   const label = id => { const l = (names[id] || {}).labels || {}; return (l.ru || {}).value || ''; };
-  film.genres = genres.map(label).filter(Boolean).slice(0, 5);
-  film.countries = countries.map(label).filter(Boolean);
+  film.genres = genresOf({ genres: genres.map(label).filter(Boolean) }).slice(0, 5);
+  film.countries = countriesOf({ countries: countries.map(label).filter(Boolean) });
   if (f.id > 0) Object.assign(film, { wiki: '', tt: '' });
   else await Promise.all([wikiPosters([film]), wikiPeople(e).then(p => Object.assign(film, p))]);
   return Object.assign(film, m, { id: f.id, page: page || '' });
@@ -367,6 +426,7 @@ async function runTitles(list, visible) {
   job.rest = [...hard, ...queue];
   job.running = false;
   drawTitles();
+  setTimeout(fillGenres, 1000);
   if (top_().name !== 'titles') toast(job.rest.length ? `Добавлено: ${job.added}. Осталось проверить: ${job.rest.length}` : job.missed.length ? `Добавлено: ${job.added}. Не найдено: ${job.missed.length}` : `Добавлено: ${job.added}`, 'Открыть', () => go({ name: 'titles' }));
 }
 
@@ -403,7 +463,7 @@ function toast(text, action, run) {
 }
 
 // ---------- Navigation ----------
-const ui = { tools: false, shelf: 'film', tab: 'want', q: '', sort: { want: 'added', seen: 'added' }, scroll: {}, find: { q: '', items: null, error: '', busy: false, scroll: 0 } };
+const ui = { tools: false, shelf: 'film', tab: 'want', q: '', genre: '', country: '', sort: { want: 'added', seen: 'added' }, scroll: {}, find: { q: '', items: null, error: '', busy: false, scroll: 0 } };
 let stack = [{ name: 'list' }];
 const top_ = () => stack[stack.length - 1];
 
@@ -466,14 +526,15 @@ function listPage() {
   const shelf = id => `<button class="shelf" data-shelf="${id}" aria-pressed="${ui.shelf === id}">${SHELVES[id]}</button>`;
   const tab = (id, label) => `<button class="tab" role="tab" data-tab="${id}" aria-selected="${ui.tab === id}">${label}, ${count(id)}</button>`;
   const sorts = Object.entries(SORTS).filter(([k]) => k !== 'my' || ui.tab === 'seen');
-  const tools = ui.tools && count(ui.tab) > 0;
+  const tools = ui.tools && count(ui.tab) > 0, narrowed = () => !!(ui.q || ui.genre || ui.country || ui.sort[ui.tab] !== 'added');
   view.innerHTML = `<div class="screen${tools ? ' with-tools' : ''}">
-    <div class="scroll"><div id="rows"></div></div><div class="veil"></div>
+    <div class="scroll"><div id="narrowed"></div><div id="rows"></div></div><div class="veil"></div>
     <header class="bar glass"><div class="bar-line"><div class="shelves" role="group" aria-label="Полка">${shelf('film')}${shelf('series')}</div>
-      ${count(ui.tab) ? `<button class="icon${ui.q || ui.sort[ui.tab] !== 'added' ? ' on' : ''}" id="tools" aria-expanded="${tools}" aria-label="Поиск в списке и порядок">${ICON.sort}</button>` : ''}
+      ${count(ui.tab) ? `<button class="icon${narrowed() ? ' on' : ''}" id="tools" aria-expanded="${tools}" aria-label="Фильтр, поиск в списке и порядок">${ICON.sort}</button>` : ''}
       <button class="icon" id="gear" aria-label="Настройки">${ICON.gear}</button></div>
       ${tools ? `<div class="tools"><input class="field" id="filter" type="search" placeholder="В списке" aria-label="Найти в списке" value="${esc(ui.q)}">
-        <select class="field" id="sort" aria-label="Порядок">${sorts.map(([k, v]) => `<option value="${k}"${ui.sort[ui.tab] === k ? ' selected' : ''}>${v[0]}</option>`).join('')}</select></div>` : ''}</header>
+        <select class="field" id="sort" aria-label="Порядок">${sorts.map(([k, v]) => `<option value="${k}"${ui.sort[ui.tab] === k ? ' selected' : ''}>${v[0]}</option>`).join('')}</select>
+        <select class="field half" id="genre" aria-label="Жанр"></select><select class="field half" id="country" aria-label="Страна"></select></div>` : ''}</header>
     <div class="dock"><div class="tabs glass" role="tablist">${tab('want', 'Хочу')}${tab('seen', 'Просмотрено')}</div>
       <button class="round" id="add" aria-label="${ui.shelf === 'series' ? 'Найти сериал' : 'Найти фильм'}">${ICON.search}</button></div></div>`;
   fillRows();
@@ -482,13 +543,29 @@ function listPage() {
   $('#add').onclick = () => { $('#toast').hidden = true; ui.find = { q: '', items: null, error: '', busy: false, scroll: 0 }; go({ name: 'search' }); };
   const change = set => () => { keepScroll(); set(); ui.q = ''; render(); };
   view.querySelectorAll('[data-tab]').forEach(b => { b.onclick = change(() => { ui.tab = b.dataset.tab; }); });
-  view.querySelectorAll('[data-shelf]').forEach(b => { b.onclick = change(() => { ui.shelf = b.dataset.shelf; }); });
+  view.querySelectorAll('[data-shelf]').forEach(b => { b.onclick = change(() => { ui.shelf = b.dataset.shelf; ui.genre = ui.country = ''; }); });
   if ($('#tools')) $('#tools').onclick = change(() => { ui.tools = !tools; });
   if (tools) {
-    const dot = () => $('#tools').classList.toggle('on', !!ui.q || ui.sort[ui.tab] !== 'added');
+    const dot = () => $('#tools').classList.toggle('on', narrowed());
     $('#filter').oninput = e => { ui.q = e.target.value; dot(); fillRows(); };
     $('#sort').onchange = e => { ui.sort[ui.tab] = e.target.value; dot(); fillRows(); $('.scroll').scrollTop = 0; };
+    for (const k of ['genre', 'country']) $('#' + k).onchange = e => { ui[k] = e.target.value; dot(); fillFilters(); fillRows(); $('.scroll').scrollTop = 0; };
+    fillFilters();
   }
+}
+
+/** Choices with the number of films; each list takes the other choice into account. */
+function fillFilters() {
+  if (!$('#genre')) return;
+  const all = films.filter(f => f.status === ui.tab && shelfOf(f) === ui.shelf);
+  const fill = (id, any, own, rest) => {
+    const n = {};
+    all.filter(rest).forEach(f => own(f).forEach(x => { n[x] = (n[x] || 0) + 1; }));
+    if (ui[id] && !n[ui[id]]) n[ui[id]] = 0;
+    $('#' + id).innerHTML = `<option value="">${any}</option>` + Object.keys(n).sort((a, b) => a.localeCompare(b, 'ru')).map(x => `<option value="${esc(x)}"${ui[id] === x ? ' selected' : ''}>${esc(x)} (${n[x]})</option>`).join('');
+  };
+  fill('genre', 'Все жанры', genresOf, f => !ui.country || countriesOf(f).includes(ui.country));
+  fill('country', 'Все страны', countriesOf, f => !ui.genre || genresOf(f).includes(ui.genre));
 }
 
 function fillRows() {
@@ -496,11 +573,14 @@ function fillRows() {
   const series = ui.shelf === 'series';
   const q = ui.q.trim().toLowerCase();
   const text = f => [f.name, f.orig, f.year, f.note, ...f.genres].join(' ').toLowerCase();
-  const shown = all.filter(f => !q || text(f).includes(q)).sort(SORTS[ui.sort[ui.tab]][1]);
+  const shown = all.filter(f => (!q || text(f).includes(q)) && (!ui.genre || genresOf(f).includes(ui.genre)) && (!ui.country || countriesOf(f).includes(ui.country))).sort(SORTS[ui.sort[ui.tab]][1]);
   const empty = (h, p) => `<div class="empty"><h2>${h}</h2><p>${p}</p></div>`;
+  const unknown = all.filter(f => (ui.genre && !f.genres.length) || (ui.country && !f.countries.length)).length;
+  $('#narrowed').innerHTML = all.length && (ui.genre || ui.country) ? `<div class="narrowed"><p>${esc([ui.genre, ui.country].filter(Boolean).join(', ').replace(/^./, c => c.toUpperCase()))}: ${shown.length}${unknown ? `<span>Ещё не загружены жанр или страна: ${unknown}</span>` : ''}</p><button class="btn" id="reset">Сбросить</button></div>` : '';
+  if ($('#reset')) $('#reset').onclick = () => { ui.genre = ui.country = ''; render(); };
   $('#rows').className = shown.length ? 'grid' : '';
   $('#rows').innerHTML = shown.length ? shown.map(cellHtml).join('')
-    : all.length ? empty('Ничего не нашлось', 'В этом списке нет такого названия, жанра или комментария.')
+    : all.length ? empty('Ничего не нашлось', ui.genre || ui.country ? 'С таким жанром и страной в этом списке ничего нет.' : 'В этом списке нет такого названия, жанра или комментария.')
     : ui.tab === 'want' ? empty('Здесь пока пусто', `Нажмите на лупу внизу, найдите ${series ? 'сериал' : 'фильм'} и добавьте его в список.`)
     : empty('Пока ничего не просмотрено', `Посмотрели ${series ? 'сериал' : 'фильм'}? Нажмите и подержите его постер в списке «Хочу».`);
   bindRows();
@@ -672,7 +752,7 @@ function filmPage(page) {
       const now = Date.now(), status = b.dataset.add;
       films.push(clean({ ...f, status, added: now, seenAt: status === 'seen' ? now : null, synced: page.fresh ? now : 0 }));
       save();
-      ui.shelf = shelfOf(f); ui.tab = status; ui.q = '';
+      ui.shelf = shelfOf(f); ui.tab = status; ui.q = ui.genre = ui.country = '';
       toast(`Добавлен: ${SHELVES[ui.shelf]}, «${status === 'seen' ? 'Просмотрено' : 'Хочу'}»`);
       render();
       if ($('#film-scroll')) $('#film-scroll').scrollTop = 0;
@@ -682,7 +762,7 @@ function filmPage(page) {
     $('#move').onclick = () => { move(mine, mine.status === 'want' ? 'seen' : 'want'); render(); if (mine.status === 'seen') showRate(); else $('#film-scroll').scrollTop = 0; };
     $('#shelf').onclick = () => {
       mine.shelf = isSeries(mine) ? 'film' : 'series';
-      ui.shelf = mine.shelf; ui.q = '';
+      ui.shelf = mine.shelf; ui.q = ui.genre = ui.country = '';
       save();
       render();
       toast(`Теперь на полке «${SHELVES[mine.shelf]}»`);
@@ -915,3 +995,4 @@ window.onProgress = p => { const s = $('#upstatus'); if (s && update.busy) s.tex
 render();
 if (loadFailed) toast('Файл картотеки повреждён, его копия сохранена отдельно');
 checkUpdate(false);
+setTimeout(fillGenres, 4000);

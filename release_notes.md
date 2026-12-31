@@ -1,3 +1,2 @@
-- Films that KinoPoisk does not have are now found too: the description, poster, director and actors come from Wikipedia and Wikidata. KinoPoisk still comes first.
-- If such a film later appears on KinoPoisk, the app switches to its data by itself. Your rating and comment stay.
-- Loading a list of titles uses the same rule.
+- Your list can be filtered by genre and by country. Open the panel with the button next to the settings.
+- Genres and countries of films loaded as a list are filled in by themselves, there is no need to open each film.
