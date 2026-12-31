@@ -1,2 +1,2 @@
-- The film page shows the director and the main actors with photos. Tap a person to open their page on KinoPoisk.
-- Films saved earlier get this when you open them.
+- Loading a list of titles no longer stops when a server is busy: the app waits and tries again by itself.
+- Titles that were not checked yet are counted separately and are no longer shown as "not found".

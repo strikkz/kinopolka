@@ -93,12 +93,15 @@ const searchFilms = async q => (Native.hasKey()
   : openSearch(q));
 const loadFilm = async f => (Native.hasKey() ? { ...fromApi(await api('/api/v2.2/films/' + f.id)), src: 'kp' } : openFilm(f));
 
+/** Marks an error after which the same request is worth repeating. */
+const again = e => Object.assign(e, { again: true });
+
 async function open(host, params) {
   const r = await request('fetch', `https://${host}/w/api.php?format=json&formatversion=2&` + new URLSearchParams(params));
-  if (r.status !== 200) throw new Error(r.status === 0 ? ERRORS[0] : r.status === 429 ? ERRORS[429] : `Сервер не отвечает (ошибка ${r.status}). Попробуйте позже.`);
+  if (r.status !== 200) throw again(new Error(r.status === 0 ? ERRORS[0] : r.status === 429 ? ERRORS[429] : `Сервер не отвечает (ошибка ${r.status}). Попробуйте позже.`));
   let j;
   try { j = JSON.parse(r.body); } catch (e) { j = null; }
-  if (!j || j.error) throw new Error('Сервер прислал непонятный ответ. Попробуйте позже.');
+  if (!j || j.error) throw again(new Error('Сервер перегружен. Попробуйте позже.')); // a busy server answers 200 with { error }
   return j;
 }
 const wikidata = params => open('www.wikidata.org', params);
@@ -209,15 +212,16 @@ const posterOf = id => `https://st.kp.yandex.net/images/film_iphone/iphone360_${
 // ---------- Loading a list of titles ----------
 /* The file has { titles: [{ name, orig, year, series, id? }] }. A title is added only if its name, year and kind all match,
    everything doubtful is shown to the user. Films already on the shelf are skipped, so a stopped loading can be repeated. */
-const job = { all: [], done: 0, added: 0, missed: [], running: false, error: '', check: false };
+const job = { all: [], done: 0, added: 0, missed: [], rest: [], running: false, error: '', check: false };
 const same = (a, b) => { const x = words(bare(a || '')).join(' '); return !!x && x === words(bare(b || '')).join(' '); };
 const near = (a, b) => Math.abs(parseInt(a, 10) - parseInt(b, 10)) <= 1;
+let RETRY = 3000;
 const pause = ms => new Promise(done => setTimeout(done, ms));
 
-/** Repeats a request that was refused because there were too many of them. */
+/** Repeats a request that failed because the server was busy or the connection was lost for a while. */
 async function patiently(run) {
   for (let i = 0; ; i++) {
-    try { return await run(); } catch (e) { if (e.message !== ERRORS[429] || i > 4) throw e; await pause(4000 * (i + 1)); }
+    try { return await run(); } catch (e) { if (!e.again || i > 4) throw e; await pause(RETRY * (i + 1)); }
   }
 }
 
@@ -270,7 +274,7 @@ function startTitles(list) {
 }
 
 async function runTitles(list, visible) {
-  Object.assign(job, { running: true, error: '', check: false, missed: [], done: 0, total: list.length });
+  Object.assign(job, { running: true, error: '', check: false, missed: [], rest: [], done: 0, total: list.length });
   drawTitles();
   const has = t => films.some(f => (t.id && f.id === t.id) || (isSeries(f) === t.series && near(f.year, t.year) && (same(f.name, t.name) || (t.orig && same(f.orig, t.orig)))));
   const queue = list.slice(), hard = [];
@@ -283,32 +287,37 @@ async function runTitles(list, visible) {
           await addTitle(t, f);
         }
         job.done++;
-      } catch (e) { queue.unshift(t); job.error = e.message; }
+      } catch (e) {
+        // No connection: everything waits. Otherwise only this title goes on to the search on KinoPoisk.
+        if (e.message === ERRORS[0]) { queue.unshift(t); job.error = e.message; } else hard.push(t);
+      }
       drawTitles();
     }
   };
-  await Promise.all([worker(), worker(), worker()]);
+  await Promise.all([worker(), worker()]);
   // One page at a time and without hurry: KinoPoisk does not like haste.
   hard.sort((a, b) => b.added - a.added);
-  let show = visible;
+  let show = visible, failed = 0;
   while (hard.length && !job.error && !job.check) {
     const t = hard[0];
     try {
       const f = await findOnSite(t, show);
       show = false;
+      failed = 0;
       if (f) { await addTitle(t, f); job.done++; } else job.missed.push(t);
       hard.shift();
       drawTitles();
       if (hard.length) await pause(1200);
     } catch (e) {
       if (e.check) job.check = true;
-      else { job.missed.push(t); hard.shift(); }
+      else if (++failed > 3) job.error = e.message;
+      else await pause(RETRY * failed);
     }
   }
-  job.missed.push(...hard, ...queue);
+  job.rest = [...hard, ...queue];
   job.running = false;
   drawTitles();
-  if (top_().name !== 'titles') toast(job.missed.length ? `Добавлено: ${job.added}. Не найдено: ${job.missed.length}` : `Добавлено: ${job.added}`, 'Открыть', () => go({ name: 'titles' }));
+  if (top_().name !== 'titles') toast(job.rest.length ? `Добавлено: ${job.added}. Осталось проверить: ${job.rest.length}` : job.missed.length ? `Добавлено: ${job.added}. Не найдено: ${job.missed.length}` : `Добавлено: ${job.added}`, 'Открыть', () => go({ name: 'titles' }));
 }
 
 // ---------- Helpers ----------
@@ -726,14 +735,14 @@ function titlesPage() {
 function drawTitles() {
   const box = $('#titles');
   if (!box) return;
-  const left = job.missed.length;
-  box.innerHTML = `<div class="settings"><section><h2>${job.running ? `Ищу: ${job.done} из ${job.total}` : 'Готово'}</h2>
+  const left = job.missed.length, rest = job.rest.length;
+  box.innerHTML = `<div class="settings"><section><h2>${job.running ? `Ищу: ${job.done} из ${job.total}` : rest ? 'Остановилось' : 'Готово'}</h2>
       ${job.running ? `<progress max="${job.total}" value="${job.done}"></progress><p>Не закрывайте приложение. Если остановится, загрузите тот же файл ещё раз: добавленное не повторится.</p>` : ''}
-      <p class="status">Добавлено: ${job.added}</p>
+      <p class="status">Добавлено: ${job.added}</p>${!job.running && rest ? `<p class="status">Осталось проверить: ${rest}</p>` : ''}
       ${job.error ? `<p class="status">${esc(job.error)}</p>` : ''}${job.check ? '<p class="status">КиноПоиск просит подтвердить, что вы не робот. Пройдите проверку, и поиск продолжится.</p>' : ''}
-      ${!job.running && left ? `<button class="btn main" id="retry">${job.check ? 'Открыть проверку' : job.error ? 'Продолжить' : 'Поискать ещё раз'}</button>` : ''}</section>
-    ${!job.running && left ? `<section><h2>Не найдено: ${left}</h2><p>Нажмите на название, чтобы найти вручную.</p>${job.missed.map((t, i) => `<button class="btn" data-miss="${i}">${esc(t.name)}, ${t.year}</button>`).join('')}</section>` : ''}</div>`;
-  if ($('#retry')) $('#retry').onclick = () => runTitles(job.missed, job.check);
+      ${!job.running && left + rest ? `<button class="btn main" id="retry">${job.check ? 'Открыть проверку' : rest ? 'Продолжить' : 'Поискать ещё раз'}</button>` : ''}</section>
+    ${!job.running && left && !rest ? `<section><h2>Не найдено: ${left}</h2><p>Нажмите на название, чтобы найти вручную.</p>${job.missed.map((t, i) => `<button class="btn" data-miss="${i}">${esc(t.name)}, ${t.year}</button>`).join('')}</section>` : ''}</div>`;
+  if ($('#retry')) $('#retry').onclick = () => runTitles([...job.rest, ...job.missed], job.check);
   box.querySelectorAll('[data-miss]').forEach(b => {
     b.onclick = () => { ui.find = { q: job.missed[b.dataset.miss].name, items: null, error: '', busy: false, scroll: 0 }; go({ name: 'search' }); runSearch(); };
   });
