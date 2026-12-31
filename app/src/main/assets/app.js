@@ -2,7 +2,6 @@
 /* UI and logic of Kinopolka. The Android side (MainActivity.java) gives the `Native` object:
    network requests, storage, file export/import and installing updates. */
 
-const REPO = 'strikkz/kinopolka';
 const REFRESH_MS = 7 * 24 * 3600 * 1000; // ratings of a saved film are refreshed when opened, at most weekly
 
 // ---------- Android bridge ----------
@@ -42,6 +41,7 @@ function clean(f) {
   return {
     id, name: str(f.name) || 'Без названия', orig: str(f.orig), year: str(f.year), poster: str(f.poster), type: str(f.type),
     len: num(f.len), kp: num(f.kp), imdb: num(f.imdb), genres: list(f.genres), countries: list(f.countries), desc: str(f.desc),
+    qid: /^Q\d+$/.test(f.qid) ? f.qid : '', wiki: f.wiki === true,
     status: f.status === 'seen' ? 'seen' : 'want', my: my >= 1 && my <= 10 ? Math.round(my) : null, note: str(f.note),
     added: num(f.added) || Date.now(), seenAt: num(f.seenAt), synced: num(f.synced) || 0,
   };
@@ -80,9 +80,114 @@ async function api(path) {
   if (r.status !== 200) throw new Error(ERRORS[r.status] || `Сервер КиноПоиска не отвечает (ошибка ${r.status}). Попробуйте позже.`);
   try { return JSON.parse(r.body); } catch (e) { throw new Error('Сервер прислал непонятный ответ. Попробуйте позже.'); }
 }
-const searchFilms = async q =>
-  ((await api('/api/v2.1/films/search-by-keyword?page=1&keyword=' + encodeURIComponent(q))).films || []).map(fromApi).filter(f => f.id > 0);
-const loadFilm = async id => fromApi(await api('/api/v2.2/films/' + id));
+/* Two sources of film data:
+   - by default open ones, without any key: Wikidata (search, year, genres), rating.kinopoisk.ru
+     (KinoPoisk and IMDb ratings), Russian Wikipedia (description);
+   - with a personal key, Kinopoisk Api Unofficial, which also has KinoPoisk's own descriptions. */
+const searchFilms = async q => (Native.hasKey()
+  ? ((await api('/api/v2.1/films/search-by-keyword?page=1&keyword=' + encodeURIComponent(q))).films || []).map(fromApi).filter(f => f.id > 0)
+  : openSearch(q));
+const loadFilm = async f => (Native.hasKey() ? { ...fromApi(await api('/api/v2.2/films/' + f.id)), wiki: false } : openFilm(f));
+
+async function open(host, params) {
+  const r = await request('fetch', `https://${host}/w/api.php?format=json&formatversion=2&` + new URLSearchParams(params));
+  if (r.status !== 200) throw new Error(r.status === 0 ? ERRORS[0] : r.status === 429 ? ERRORS[429] : `Сервер не отвечает (ошибка ${r.status}). Попробуйте позже.`);
+  let j;
+  try { j = JSON.parse(r.body); } catch (e) { j = null; }
+  if (!j || j.error) throw new Error('Сервер прислал непонятный ответ. Попробуйте позже.');
+  return j;
+}
+const wikidata = params => open('www.wikidata.org', params);
+const entities = async (ids, props) =>
+  (await wikidata({ action: 'wbgetentities', ids: ids.join('|'), props, languages: 'ru|en|mul', sitefilter: 'ruwiki' })).entities || {};
+
+/** KinoPoisk and IMDb ratings; empty if there are none. */
+async function ratings(id) {
+  const r = await request('fetch', `https://rating.kinopoisk.ru/${id}.xml`);
+  if (r.status !== 200) return { kp: null, imdb: null, votes: 0 };
+  const get = tag => (r.body.match(new RegExp(`<${tag}_rating[^>]*>([\\d.]+)<`)) || [])[1];
+  const votes = Number((r.body.match(/<kp_rating[^>]*num_vote="(\d+)"/) || [])[1]) || 0;
+  return { kp: parseFloat(get('kp')) || null, imdb: parseFloat(get('imdb')) || null, votes };
+}
+
+const values = (e, prop) => {
+  const all = ((e.claims || {})[prop] || []).filter(c => c.rank !== 'deprecated' && c.mainsnak.datavalue);
+  const best = all.filter(c => c.rank === 'preferred');
+  return (best.length ? best : all).map(c => c.mainsnak.datavalue.value);
+};
+const SERIES = new Set(['Q5398426', 'Q1259759', 'Q581714', 'Q15416', 'Q63952888', 'Q117467246', 'Q526877']);
+
+function fromEntity(e) {
+  const label = l => ((e.labels || {})[l] || {}).value || '';
+  const about = l => ((e.descriptions || {})[l] || {}).value || '';
+  const title = (values(e, 'P1476')[0] || {}).text || label('en') || label('mul');
+  const name = label('ru') || title || 'Без названия';
+  const years = [...values(e, 'P577'), ...values(e, 'P580')].map(v => parseInt(v.time.slice(1, 5), 10)).filter(y => y > 1800);
+  const series = values(e, 'P31').some(v => SERIES.has(v.id)) || /сериал/i.test(about('ru'));
+  const minutes = values(e, 'P2047').filter(v => /Q7727$/.test(v.unit)).map(v => Number(v.amount));
+  const id = Number(values(e, 'P2603')[0]);
+  return {
+    id, qid: e.id, name, orig: title === name ? '' : title, year: years.length ? String(Math.min(...years)) : '',
+    poster: `https://st.kp.yandex.net/images/film_iphone/iphone360_${id}.jpg`, type: series ? 'TV_SERIES' : 'FILM',
+    len: minutes.length ? Math.round(Math.max(...minutes)) : null, kp: null, imdb: null, genres: [], countries: [],
+    desc: about('ru').replace(/^./, c => c.toUpperCase()), wiki: false,
+  };
+}
+
+const words = s => s.toLowerCase().replace(/ё/g, 'е').split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+
+async function openSearch(q) {
+  const list = q.split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+  if (!list.length) return [];
+  const ask = async text => ((await wikidata({ action: 'query', list: 'search', srlimit: 14, srprop: '', srsearch: text + ' haswbstatement:P2603' })).query.search || []).map(x => x.title);
+  const last = list[list.length - 1];
+  const started = last.length > 2 ? [...list.slice(0, -1), last + '*'].join(' ') : ''; // the last word may be unfinished
+  let ids = [...new Set((await Promise.all([ask(list.join(' ')), started ? ask(started) : []])).flat())];
+  if (!ids.length) ids = await ask(list.map(w => (w.length > 3 ? w + '~' : w)).join(' ')); // forgives typos
+  if (!ids.length) return [];
+  const found = await entities(ids.slice(0, 16), 'labels|descriptions|claims');
+  const seen = new Set();
+  const items = Object.values(found).filter(e => e.claims).map(fromEntity).filter(f => f.id > 0 && !seen.has(f.id) && seen.add(f.id));
+  await Promise.all(items.map(async f => Object.assign(f, await ratings(f.id))));
+  // Exact titles first, then titles that begin with the text; the best known films go first in each group.
+  const want = words(q).join(' ');
+  const rank = f => Math.min(...[f.name, f.orig].map(n => { const s = words(n).join(' '); return s === want ? 0 : s.startsWith(want) ? 1 : s.includes(want) ? 2 : 3; }));
+  return items.map(f => ({ f, r: rank(f) })).sort((a, b) => a.r - b.r || b.f.votes - a.f.votes).map(x => x.f);
+}
+
+async function openFilm(f) {
+  const marks = ratings(f.id);
+  if (!f.qid) return marks;
+  const e = (await entities([f.qid], 'labels|descriptions|claims|sitelinks'))[f.qid];
+  if (!e || !e.claims) return marks;
+  const film = fromEntity(e);
+  const genres = values(e, 'P136').map(v => v.id), countries = values(e, 'P495').map(v => v.id);
+  const page = ((e.sitelinks || {}).ruwiki || {}).title;
+  const [m, names, text] = await Promise.all([
+    marks,
+    genres.length + countries.length ? entities([...new Set([...genres, ...countries])].slice(0, 50), 'labels').catch(() => ({})) : {},
+    page ? open('ru.wikipedia.org', { action: 'query', prop: 'extracts', explaintext: 1, exsectionformat: 'wiki', redirects: 1, titles: page })
+      .then(j => (j.query.pages[0] || {}).extract || '').catch(() => '') : '',
+  ]);
+  const label = id => { const l = (names[id] || {}).labels || {}; return (l.ru || {}).value || ''; };
+  film.genres = genres.map(label).filter(Boolean).slice(0, 5);
+  film.countries = countries.map(label).filter(Boolean);
+  const desc = describe(text);
+  if (desc) { film.desc = desc; film.wiki = true; }
+  return Object.assign(film, m, { id: f.id });
+}
+
+/** First paragraph of the article and the beginning of its plot; the rest of the plot would be a spoiler. */
+function describe(text) {
+  const cut = (s, max) => {
+    const p = s.trim().split('\n')[0].replace(/\u0301/g, '').trim();
+    if (p.length <= max) return p;
+    const end = Math.max(...['. ', '! ', '? ', '… '].map(x => p.lastIndexOf(x, max)));
+    return end > max / 3 ? p.slice(0, end + 1) : p.slice(0, p.lastIndexOf(' ', max)) + '…';
+  };
+  const plot = text.match(/\n==\s*(?:Сюжет|Синопсис|Краткое содержание|О сериале|О фильме)[^=\n]*==\s*\n+(?!=)([^\n]+)/i);
+  return [cut(text.split('\n==')[0], 600), plot ? cut(plot[1], 420) : ''].filter(Boolean).join('\n\n');
+}
 
 // ---------- Helpers ----------
 const $ = s => document.querySelector(s);
@@ -146,9 +251,9 @@ const SORTS = {
 
 function rowHtml(f, mode) {
   const saved = mode === 'search' && find(f.id);
-  const meta = [f.year, isSeries(f) ? 'сериал' : '', f.genres.slice(0, 2).join(', ')].filter(Boolean).join(' · ');
+  const meta = [f.year, mode === 'search' ? f.orig : '', isSeries(f) ? 'сериал' : '', f.genres.slice(0, 2).join(', ')].filter(Boolean).join(' · ');
   const marks = mode === 'search'
-    ? `<span>КиноПоиск ${score(f.kp)}</span>${saved ? `<span class="saved">${saved.status === 'seen' ? 'Просмотрен' : 'В списке'}</span>` : ''}`
+    ? `<span>КП ${score(f.kp)}</span>${Native.hasKey() ? '' : `<span>IMDb ${score(f.imdb)}</span>`}${saved ? `<span class="saved">${saved.status === 'seen' ? 'Просмотрен' : 'В списке'}</span>` : ''}`
     : `<span>КП ${score(f.kp)}</span><span>IMDb ${score(f.imdb)}</span>${f.my ? `<span class="mine">Моя <b>${f.my}</b></span>` : ''}`;
   return `<div class="row"><button class="row-main" data-open="${f.id}">${poster(f)}<span class="info">
     <span class="name">${esc(f.name)}</span><span class="meta">${esc(meta)}</span>
@@ -224,13 +329,13 @@ function searchPage() {
   input.onkeydown = e => { if (e.key === 'Enter') { input.blur(); runSearch(); } };
   fillFound();
   if (ui.find.items) $('.scroll').scrollTop = ui.find.scroll;
-  else if (Native.hasKey()) input.focus();
+  else input.focus();
 }
 
 async function runSearch() {
   clearTimeout(typing);
   const s = ui.find, q = s.q.trim();
-  if (!q || !Native.hasKey() || (s.last === q && !s.error)) return;
+  if (!q || (s.last === q && !s.error)) return;
   const no = ++searchNo;
   s.last = q; s.busy = true; s.error = '';
   fillFound();
@@ -249,14 +354,11 @@ async function runSearch() {
 function fillFound() {
   const box = $('#found'), s = ui.find;
   if (!box) return;
-  if (!Native.hasKey()) {
-    box.innerHTML = `<div class="empty"><h2>Нужен ключ доступа</h2><p>Он бесплатный и вводится один раз. Без него КиноПоиск не отдаёт данные.</p><button class="btn main" id="key">Ввести ключ</button></div>`;
-    $('#key').onclick = () => go({ name: 'settings' });
-  } else if (s.busy) box.innerHTML = '<div class="empty"><p>Ищу…</p></div>';
+  if (s.busy) box.innerHTML = '<div class="empty"><p>Ищу…</p></div>';
   else if (s.error) {
     box.innerHTML = `<div class="empty"><h2>Не получилось</h2><p>${esc(s.error)}</p><button class="btn" id="again">Повторить</button></div>`;
     $('#again').onclick = runSearch;
-  } else if (s.items && !s.items.length) box.innerHTML = '<div class="empty"><h2>Ничего не найдено</h2><p>Попробуйте другое написание или оригинальное название.</p></div>';
+  } else if (s.items && !s.items.length) box.innerHTML = '<div class="empty"><h2>Ничего не найдено</h2><p>Попробуйте написать иначе или введите оригинальное название.</p></div>';
   else if (s.items) { box.innerHTML = s.items.map(f => rowHtml(f, 'search')).join(''); box.scrollTop = 0; bindRows(s.items); }
   else box.innerHTML = '';
 }
@@ -279,6 +381,7 @@ function filmPage(page) {
       ${mine && mine.status === 'seen' ? `<section><h2>Моя оценка</h2><div class="rate">${Array.from({ length: 10 }, (_, i) => `<button data-rate="${i + 1}" aria-pressed="${mine.my === i + 1}">${i + 1}</button>`).join('')}</div></section>` : ''}
       ${mine ? `<section><h2>Комментарий</h2><textarea class="field" id="note" aria-label="Комментарий" placeholder="${mine.status === 'seen' ? 'Что понравилось или нет' : 'Например, кто посоветовал'}">${esc(mine.note)}</textarea></section>` : ''}
       <section><h2>Описание</h2><p class="desc">${esc(f.desc || (page.busy ? 'Загружаю…' : 'Описания в базе нет.'))}</p></section>
+      ${f.wiki ? '<p class="meta" style="margin-top:-14px">Описание из Википедии</p>' : ''}
       ${f.genres.length || f.countries.length ? `<p class="meta" style="white-space:normal">${esc([f.genres.join(', '), f.countries.join(', ')].filter(Boolean).join(' · '))}</p>` : ''}
       ${page.error ? `<p class="meta" style="white-space:normal">${esc(page.error)}</p>` : ''}
       <div class="links"><button class="btn" id="kp">Открыть на КиноПоиске</button></div>
@@ -320,19 +423,19 @@ function filmPage(page) {
       };
     });
   }
-  if (!page.asked && Native.hasKey() && !(mine && Date.now() - mine.synced < REFRESH_MS)) { page.asked = true; refresh(page); }
+  if (!page.asked && !(mine && Date.now() - mine.synced < REFRESH_MS)) { page.asked = true; refresh(page); }
 }
 
-/** The search answer has no IMDb rating, so the full film page is loaded when a film is opened. */
+/** The search answer is short, so the full data is loaded when a film is opened. */
 async function refresh(page) {
   page.busy = true;
   try {
-    const full = await loadFilm(page.id);
+    const full = await loadFilm(find(page.id) || page.film);
     page.fresh = true;
     const mine = find(page.id);
     for (const target of [mine, page.film]) {
       if (!target) continue;
-      for (const [k, v] of Object.entries(full)) if (k !== 'id' && v != null && v !== '' && v.length !== 0 && !(k === 'name' && v === 'Без названия')) target[k] = v;
+      for (const [k, v] of Object.entries(full)) if (k !== 'id' && k !== 'votes' && v != null && v !== '' && v.length !== 0 && !(k === 'name' && v === 'Без названия')) target[k] = v;
     }
     if (mine) { mine.synced = Date.now(); save(); }
   } catch (e) { page.error = 'Свежие данные не загрузились. ' + e.message; }
@@ -353,19 +456,19 @@ function settingsPage() {
   const has = Native.hasKey();
   view.innerHTML = `<div class="screen"><header class="bar back"><button class="icon" id="back" aria-label="Назад">${ICON.back}</button><h1>Настройки</h1></header>
     <div class="scroll"><div class="settings">
-      <section><h2>Ключ КиноПоиска</h2>
-        ${has ? '<p>Ключ сохранён на телефоне. Лимит бесплатного ключа — 500 запросов в сутки.</p>' : `<ol><li>Откройте сайт и зарегистрируйтесь.</li><li>Скопируйте API-ключ из профиля.</li><li>Вставьте его сюда.</li></ol>
-        <button class="btn" id="site">Открыть kinopoiskapiunofficial.tech</button>`}
-        <input class="field" id="key" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Ключ" placeholder="${has ? 'Вставьте новый ключ, чтобы заменить' : 'Вставьте ключ'}">
-        <button class="btn main" id="savekey">Проверить и сохранить</button><p class="status" id="keystatus" role="status"></p></section>
       <section><h2>Копия картотеки</h2><p>Файл со всеми фильмами, оценками и комментариями. Пригодится при смене телефона.</p>
         <div class="pair"><button class="btn" id="export">Сохранить</button><button class="btn" id="import">Загрузить</button></div></section>
       <section><h2>Обновление</h2><p>Установлена версия ${esc(Native.version())}</p><p class="status" id="upstatus" role="status">${esc(update.text)}</p>
         <button class="btn${update.url ? ' main' : ''}" id="update"${update.busy ? ' disabled' : ''}>${update.url ? 'Скачать и установить' : 'Проверить обновления'}</button></section>
+      <section><h2>Описания с КиноПоиска</h2><p>${has ? 'Ключ сохранён, фильмы ищутся в базе КиноПоиска. Лимит — 500 запросов в сутки.' : 'Необязательно. Сейчас описания берутся из Википедии. С бесплатным ключом с сайта kinopoiskapiunofficial.tech они будут с КиноПоиска, и найдётся больше редких фильмов.'}</p>
+        ${has ? '<button class="btn" id="delkey">Убрать ключ</button>' : `<button class="btn" id="site">Открыть сайт</button>
+        <input class="field" id="key" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Ключ" placeholder="Вставьте ключ">
+        <button class="btn" id="savekey">Проверить и сохранить</button><p class="status" id="keystatus" role="status"></p>`}</section>
     </div></div></div>`;
   $('#back').onclick = back;
   if ($('#site')) $('#site').onclick = () => Native.open('https://kinopoiskapiunofficial.tech/');
-  $('#savekey').onclick = saveKey;
+  if (has) $('#delkey').onclick = () => { Native.setKey(''); render(); };
+  else $('#savekey').onclick = saveKey;
   $('#export').onclick = async () => {
     const r = await request('exportFile', JSON.stringify({ version: 1, films }, null, 1));
     if (r.status === 200) toast('Копия сохранена'); else if (r.status) toast('Не удалось сохранить файл');
@@ -382,8 +485,8 @@ async function saveKey() {
   btn.disabled = false;
   if (r.status === 200 || r.status === 402 || r.status === 429) {
     Native.setKey(key);
-    toast(r.status === 402 ? 'Ключ сохранён, но на сегодня его запросы закончились' : 'Ключ работает, можно искать фильмы');
-    if (top_().name === 'settings') { if (stack.some(p => p.name === 'search')) back(); else render(); }
+    toast(r.status === 402 ? 'Ключ сохранён, но на сегодня его запросы закончились' : 'Ключ работает');
+    if (top_().name === 'settings') render();
   } else out.textContent = r.status === 401 || r.status === 403 ? 'Сервер не принял этот ключ. Проверьте, что он скопирован целиком.' : ERRORS[r.status] || `Сервер ответил ошибкой ${r.status}. Попробуйте позже.`;
 }
 
@@ -400,7 +503,7 @@ async function importFile() {
   toast(fresh.length ? `Добавлено фильмов: ${fresh.length}` : 'Все фильмы из файла уже есть', fresh.length ? 'Отменить' : '', () => { films = before; save(); render(); });
 }
 
-const showUpdate = () => { if (top_().name === 'settings') { const y = $('.scroll').scrollTop, key = $('#key').value; render(); $('.scroll').scrollTop = y; $('#key').value = key; } };
+const showUpdate = () => { if (top_().name === 'settings') { const y = $('.scroll').scrollTop, key = $('#key') && $('#key').value; render(); $('.scroll').scrollTop = y; if (key) $('#key').value = key; } };
 async function checkUpdate(byHand) {
   update.busy = true; update.text = 'Проверяю…';
   if (byHand) showUpdate();

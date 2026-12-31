@@ -147,7 +147,9 @@ public class MainActivity extends Activity {
                 String body = "";
                 try {
                     c = connect(url);
-                    c.setRequestProperty("Accept", "application/json");
+                    c.setRequestProperty("Accept", "application/json, */*;q=0.5");
+                    // Wikimedia asks every app to say who it is.
+                    c.setRequestProperty("User-Agent", "Kinopolka/" + info().versionName + " (https://github.com/" + REPO + ")");
                     if (key != null) c.setRequestProperty("X-API-KEY", key);
                     int code = c.getResponseCode();
                     if (code == 200) body = new String(readAll(c.getInputStream()), "UTF-8");
@@ -253,6 +255,14 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void api(int id, String path) {
             if (path.startsWith("/api/")) get(id, API + path, prefs.getString("key", ""));
+            else answer(id, 404, "");
+        }
+
+        /** Open sources that need no key: search and texts from Wikimedia, ratings from KinoPoisk. */
+        @JavascriptInterface
+        public void fetch(int id, String url) {
+            if (url.startsWith("https://www.wikidata.org/w/api.php?") || url.startsWith("https://ru.wikipedia.org/w/api.php?")
+                    || url.matches("https://rating\\.kinopoisk\\.ru/\\d+\\.xml")) get(id, url, null);
             else answer(id, 404, "");
         }
 

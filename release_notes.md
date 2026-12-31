@@ -1,1 +1,3 @@
-- First version: search by title, KinoPoisk and IMDb ratings, "want to watch" and "watched" lists, own rating and comment, backup file, in-app updates.
+- Search works without any key: open data from Wikidata, KinoPoisk ratings and Russian Wikipedia.
+- Search results show the original title and the IMDb rating, and typos are forgiven.
+- A Kinopoisk Api Unofficial key is now optional.

@@ -13,6 +13,9 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
+      - name: Version number
+        run: echo "VER=1.$((GITHUB_RUN_NUMBER + 2))" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v4
 
       - uses: actions/setup-java@v4
@@ -28,7 +31,7 @@ jobs:
         run: gradle :app:assembleRelease --no-daemon --stacktrace
 
       - name: Name the file
-        run: cp app/build/outputs/apk/release/app-release.apk "Kinopolka-1.${{ github.run_number }}.apk"
+        run: cp app/build/outputs/apk/release/app-release.apk "Kinopolka-${{ env.VER }}.apk"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -38,8 +41,8 @@ jobs:
       - name: Publish on the Releases page
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.${{ github.run_number }}
-          name: Kinopolka 1.${{ github.run_number }}
+          tag_name: v${{ env.VER }}
+          name: Kinopolka ${{ env.VER }}
           files: Kinopolka-*.apk
           body_path: release_notes.md
           make_latest: true
