@@ -324,6 +324,19 @@ public class MainActivity extends Activity {
             });
         }
 
+        /** Who played whom, from the film's page with the cast on kinopoisk.ru. */
+        @JavascriptInterface
+        public void kpCast(final int id, final int film) {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    if (isDestroyed()) return;
+                    if (kp == null) kp = new KpPage(MainActivity.this, root);
+                    kp.cast(id, film);
+                }
+            });
+        }
+
         /** Stills from the film's page with pictures on kinopoisk.ru. */
         @JavascriptInterface
         public void kpStills(final int id, final int film) {

@@ -121,11 +121,11 @@ textarea.field { min-height: 92px; padding: 14px 16px; border-radius: 20px; resi
 /* The strip goes to the edges of the sheet */
 .people { display: flex; gap: 12px; margin: 0 -18px; padding: 2px 18px 4px; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: none; }
 .people::-webkit-scrollbar { display: none; }
-.person { flex: none; width: 84px; display: flex; flex-direction: column; gap: 6px; text-align: center; }
-.face { position: relative; width: 84px; height: 108px; border-radius: 20px; overflow: hidden; background: #cfe4e9; display: grid; place-items: center; font-size: 22px; font-weight: 600; color: var(--dim); }
+.person { flex: none; width: 92px; display: flex; flex-direction: column; gap: 6px; text-align: center; }
+.face { position: relative; width: 92px; height: 116px; border-radius: 20px; overflow: hidden; background: #cfe4e9; display: grid; place-items: center; font-size: 22px; font-weight: 600; color: var(--dim); }
 .face img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; object-position: 50% 20%; }
 .who { font-size: 13px; line-height: 1.25; font-weight: 500; overflow-wrap: anywhere; }
-.role { font-size: 12px; line-height: 1.2; color: var(--dim); margin-top: -3px; }
+.role { font-size: 12px; line-height: 1.25; color: var(--dim); margin-top: -2px; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
 .source { margin-top: 8px; }
 .stack { display: grid; gap: 8px; }
 .float { position: absolute; z-index: 3; top: calc(var(--top) + 10px); width: 52px; height: 52px; border-radius: 26px; display: grid; place-items: center; }

@@ -1,2 +1,2 @@
-- The film page has stills: a strip under the actors. Tap a still to see it on the whole screen and swipe to the next one.
-- Stills load when you open a film or a series, also for those saved earlier.
+- The film page shows who played whom: the role is under the actor's name.
+- Roles load when you open a film or a series, also for those saved earlier.

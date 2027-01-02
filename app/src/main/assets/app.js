@@ -38,14 +38,14 @@ function clean(f) {
   const str = v => (typeof v === 'string' ? v : '');
   const num = v => (typeof v === 'number' && isFinite(v) ? v : null);
   const list = v => (Array.isArray(v) ? v.filter(x => typeof x === 'string') : []);
-  const people = v => (Array.isArray(v) ? v.filter(p => p && Number.isInteger(p.id) && p.id !== 0 && str(p.name)).map(p => ({ id: p.id, name: p.name, ...(/^https:/.test(p.photo) ? { photo: p.photo } : {}) })) : []);
+  const people = v => (Array.isArray(v) ? v.filter(p => p && Number.isInteger(p.id) && p.id !== 0 && str(p.name)).map(p => ({ id: p.id, name: p.name, ...(str(p.role) ? { role: p.role } : {}), ...(/^https:/.test(p.photo) ? { photo: p.photo } : {}) })) : []);
   const my = num(f.my);
   return {
     id, name: str(f.name) || 'Без названия', orig: str(f.orig), year: str(f.year), poster: str(f.poster), type: str(f.type),
     len: num(f.len), kp: num(f.kp), imdb: num(f.imdb), genres: list(f.genres), countries: list(f.countries), desc: str(f.desc),
     qid: /^Q\d+$/.test(f.qid) ? f.qid : '', shelf: f.shelf === 'film' || f.shelf === 'series' ? f.shelf : '', big: str(f.big), blurb: str(f.blurb), age: str(f.age), kpData: f.kpData === true, kpVer: num(f.kpVer) || 0, directors: people(f.directors), actors: people(f.actors), src: ['kp', 'wiki', 'enwiki'].includes(f.src) ? f.src : '',
     wiki: /^https:\/\/(ru|en)\.wikipedia\.org\//.test(f.wiki) ? f.wiki : '', tt: /^tt\d+$/.test(f.tt) ? f.tt : '',
-    stills: list(f.stills).filter(s => /^\d+\/[\w-]+$/.test(s)), stillsAt: num(f.stillsAt) || 0,
+    stills: list(f.stills).filter(s => /^\d+\/[\w-]+$/.test(s)), stillsAt: num(f.stillsAt) || 0, rolesAt: num(f.rolesAt) || 0,
     status: f.status === 'seen' ? 'seen' : 'want', my: my >= 1 && my <= 10 ? Math.round(my) : null, note: str(f.note),
     added: num(f.added) || Date.now(), seenAt: num(f.seenAt), synced: num(f.synced) || 0,
   };
@@ -199,7 +199,13 @@ async function wikiPosters(items) {
 /** Director and actors from Wikidata, with photos from Wikimedia Commons. */
 async function wikiPeople(e) {
   const directors = values(e, 'P57').map(v => v.id).slice(0, 4), actors = values(e, 'P161').map(v => v.id).slice(0, 10);
-  const all = [...new Set([...directors, ...actors])];
+  // The role is either an item or plain text next to the actor.
+  const played = {};
+  for (const c of (e.claims || {}).P161 || []) {
+    const q = c.qualifiers || {}, of = p => (((q[p] || [])[0] || {}).datavalue || {}).value;
+    if (c.mainsnak.datavalue) played[c.mainsnak.datavalue.value.id] = { item: (of('P453') || {}).id, text: of('P4633') };
+  }
+  const all = [...new Set([...directors, ...actors, ...actors.map(a => (played[a] || {}).item).filter(Boolean)])];
   if (!all.length) return {};
   const found = await entities(all, 'labels|claims').catch(() => ({}));
   const one = q => {
@@ -207,7 +213,8 @@ async function wikiPeople(e) {
     const name = ((l.ru || l.mul || l.en) || {}).value;
     return name ? { id: -Number(q.slice(1)), name, ...(photo ? { photo: `https://commons.wikimedia.org/wiki/Special:FilePath/${encodeURIComponent(photo)}?width=330` } : {}) } : null;
   };
-  return { directors: directors.map(one).filter(Boolean), actors: actors.map(one).filter(Boolean) };
+  const role = q => { const p = played[q] || {}, l = (found[p.item] || {}).labels || {}; return ((l.ru || l.mul || l.en) || {}).value || p.text || ''; };
+  return { directors: directors.map(one).filter(Boolean), actors: actors.map(q => { const p = one(q), r = role(q); return p && typeof r === 'string' && r ? { ...p, role: r } : p; }).filter(Boolean) };
 }
 
 /** Wikidata's genres and countries in KinoPoisk's words, so that both can stand in one filter. */
@@ -704,7 +711,7 @@ function fillFound() {
 // ---------- Film page ----------
 /** Portrait and name; without a portrait the initials stay visible. */
 const personHtml = (p, role) => `<button class="person" data-person="${p.id}"><span class="face"><span>${esc(p.name.split(' ').map(w => w[0]).slice(0, 2).join(''))}</span>
-  ${p.id > 0 || p.photo ? `<img src="${p.id > 0 ? `https://st.kp.yandex.net/images/actor_iphone/iphone360_${p.id}.jpg` : esc(p.photo)}" alt="" loading="lazy">` : ''}</span><span class="who">${esc(p.name)}</span>${role ? `<span class="role">${role}</span>` : ''}</button>`;
+  ${p.id > 0 || p.photo ? `<img src="${p.id > 0 ? `https://st.kp.yandex.net/images/actor_iphone/iphone360_${p.id}.jpg` : esc(p.photo)}" alt="" loading="lazy">` : ''}</span><span class="who">${esc(p.name)}</span>${role ? `<span class="role">${esc(role)}</span>` : ''}</button>`;
 
 const stillUrl = (s, size) => `https://avatars.mds.yandex.net/get-kinopoisk-image/${s}/${size}`;
 
@@ -724,6 +731,28 @@ function closeStills() {
   const open = $('#viewer');
   if (open) open.remove();
   return !!open;
+}
+
+/** Who played whom: read once; if nothing was found, again in a week. */
+async function loadRoles(page) {
+  const f = find(page.id) || page.film;
+  if (!f || page.id < 0 || page.rolesAsked || page.check || job.running || top_() !== page) return;
+  if (!(f.actors || []).some(p => !p.role) || (f.actors.some(p => p.role) && f.rolesAt) || Date.now() - (f.rolesAt || 0) < REFRESH_MS) return;
+  page.rolesAsked = true;
+  const r = await request('kpCast', page.id);
+  let roles = null;
+  try { roles = JSON.parse(r.body); } catch (e) { /* not read: next time */ }
+  if (r.status !== 200 || !roles) return;
+  const now = find(page.id) || page.film;
+  if (!now) return;
+  apply(page, { actors: now.actors.map(p => (typeof roles[p.id] === 'string' ? { ...p, role: roles[p.id] } : p)), rolesAt: Date.now() });
+  redraw(page);
+}
+
+/** What the film's own page does not have; one page after another. */
+async function loadMore(page) {
+  await loadRoles(page);
+  await loadStills(page);
 }
 
 /** Stills are read once; if there were none, the app looks again in a week. */
@@ -762,7 +791,7 @@ function filmPage(page) {
       ${page.check ? '<section class="stack"><p class="meta">КиноПоиск просит подтвердить, что вы не робот. После этого описание загрузится само.</p><button class="btn" id="check">Открыть проверку</button></section>' : ''}
       ${page.error ? `<p class="meta">${esc(page.error)}</p>` : ''}
       ${(f.directors || []).length || (f.actors || []).length ? `<section><h2>${[(f.directors || []).length ? 'Режиссёр' : '', (f.actors || []).length ? 'актёры' : ''].filter(Boolean).join(' и ').replace(/^./, c => c.toUpperCase())}</h2>
-        <div class="people">${(f.directors || []).map(p => personHtml(p, 'режиссёр')).join('')}${(f.actors || []).map(p => personHtml(p, '')).join('')}</div></section>` : ''}
+        <div class="people">${(f.directors || []).map(p => personHtml(p, 'режиссёр')).join('')}${(f.actors || []).map(p => personHtml(p, p.role || '')).join('')}</div></section>` : ''}
       ${(f.stills || []).length ? `<section><h2>Кадры</h2><div class="people">${f.stills.map((s, i) => `<button class="still" data-still="${i}" aria-label="Кадр ${i + 1}"><img src="${stillUrl(s, '600x900')}" alt="" loading="lazy"></button>`).join('')}</div></section>` : ''}
       ${mine ? `<section><h2>Комментарий</h2><textarea class="field" id="note" aria-label="Комментарий" placeholder="${mine.status === 'seen' ? 'Что понравилось или нет' : 'Например, кто посоветовал'}">${esc(mine.note)}</textarea></section>` : ''}
       <div class="stack">${f.id > 0 ? '<button class="btn" id="kp">Открыть на КиноПоиске</button>' : `${f.wiki ? '<button class="btn" id="wiki">Открыть в Википедии</button>' : ''}${f.tt ? '<button class="btn" id="imdb">Открыть на IMDb</button>' : ''}`}
@@ -826,7 +855,7 @@ function filmPage(page) {
     });
   }
   if (!page.asked && !(mine && mine.kpVer >= KP_VERSION && Date.now() - mine.synced < REFRESH_MS)) { page.asked = true; refresh(page); }
-  else if (!page.asked) loadStills(page);
+  else if (!page.asked && !page.more) { page.more = true; loadMore(page); }
   if (f.id > 0 && !f.big && !page.bigAsked) { page.bigAsked = true; loadPoster(page); }
 }
 
@@ -858,7 +887,8 @@ function apply(page, data) {
       if (k === 'id' || k === 'votes' || k === 'page' || k === 'ru' || k === 'en' || v == null || v === '' || v.length === 0 || (k === 'name' && v === 'Без названия')) continue;
       if (k === 'desc' && f.src && !data.src) continue; // a one-line description never replaces a real one
       if ((k === 'genres' || k === 'countries') && f.kpData && !data.kpData) continue; // KinoPoisk's own lists stay
-      f[k] = v;
+      // A newly read list of actors keeps the roles that are already known.
+      f[k] = k === 'actors' ? v.map(p => { const old = (f.actors || []).find(x => x.id === p.id); return old && old.role && !p.role ? { ...p, role: old.role } : p; }) : v;
     }
   }
   if (find(page.id)) save();
@@ -885,7 +915,7 @@ async function loadText(page, visible) {
   }
   page.busy = false;
   redraw(page);
-  loadStills(page);
+  loadMore(page);
 }
 
 /** The same for a film that KinoPoisk does not have. Then the site is asked again: the film may have appeared there. */
